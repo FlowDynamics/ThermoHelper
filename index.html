@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>ThermoHelper – Thermodynamik für Wirtschaftsingenieure (WIB21-360 · htw saar)</title>
+  <meta name="description" content="Lern- & Quiz-App zur Vorlesung Thermodynamik für Wirtschaftsingenieure (WIB21-360 · htw saar): K0–K8, 29 Vektor-Grafiken, Formelsammlung, Offline-Modus & Live Team-Challenge.">
+  <meta name="theme-color" id="theme-color-meta" content="#002B49">
+
+  <!-- iOS Safari PWA Home-Screen Integration -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ThermoHelper">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="format-detection" content="telephone=no">
+
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon-180.png">
+  <link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Loading Splash -->
+    <div id="splash-loader" class="splash-loader">
+      <img src="./icons/icon-192.png" alt="ThermoHelper" class="splash-icon">
+      <div class="splash-title">ThermoHelper</div>
+      <div class="splash-sub">Thermodynamik für Wirtschaftsingenieure · WIB21-360</div>
+      <div class="spinner"></div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Diagram Zoom Modal -->
+  <div id="diagram-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Diagramm-Vollbild">
+    <div class="modal-sheet" id="diagram-modal-content"></div>
+  </div>
+
+  <!-- Generic Confirmation / Info Modal -->
+  <div id="info-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet modal-compact" id="info-modal-content"></div>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="./js/math-format.js"></script>
+  <script src="./js/engines.js"></script>
+  <script src="./js/diagrams.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>
