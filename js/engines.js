@@ -1099,7 +1099,9 @@
         updatedAt: Number(u.updatedAt) || 0,
         resetCodeHash: u.resetCodeHash || '',
         resetCodeExpiresAt: Number(u.resetCodeExpiresAt) || 0,
-        resetRequestedAt: Number(u.resetRequestedAt) || 0
+        resetRequestedAt: Number(u.resetRequestedAt) || 0,
+        antiCheatFlags: Number(u.antiCheatFlags) || 0,
+        humanVerifiedAt: Number(u.humanVerifiedAt) || 0
       };
     },
 
@@ -1134,7 +1136,9 @@
         updatedAt: Number(obj.updatedAt) || 0,
         resetCodeHash: String(obj.resetCodeHash || '').trim(),
         resetCodeExpiresAt: Number(obj.resetCodeExpiresAt) || 0,
-        resetRequestedAt: Number(obj.resetRequestedAt) || 0
+        resetRequestedAt: Number(obj.resetRequestedAt) || 0,
+        antiCheatFlags: Number(obj.antiCheatFlags) || 0,
+        humanVerifiedAt: Number(obj.humanVerifiedAt) || 0
       };
     },
 
@@ -1230,7 +1234,9 @@
         updatedAt: now,
         resetCodeHash: '',
         resetCodeExpiresAt: 0,
-        resetRequestedAt: 0
+        resetRequestedAt: 0,
+        antiCheatFlags: 0,
+        humanVerifiedAt: now
       };
 
       const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${userKey}.json`), this._userAccountToJson(account));
@@ -1288,6 +1294,21 @@
       return { account: putStatus === 'ONLINE' ? updated : null, status: putStatus };
     },
 
+    async recordAntiCheatEvent(userKey, incrementFlag = false, verifiedAtMillis = 0, baseUrl = this.DEFAULT_BASE_URL) {
+      const { account: fresh, status: getStatus } = await this.fetchUserByKey(userKey, baseUrl);
+      if (getStatus !== 'ONLINE' || !fresh) {
+        return { account: null, status: getStatus };
+      }
+      const updated = {
+        ...fresh,
+        antiCheatFlags: incrementFlag ? ((Number(fresh.antiCheatFlags) || 0) + 1) : (Number(fresh.antiCheatFlags) || 0),
+        humanVerifiedAt: verifiedAtMillis > 0 ? verifiedAtMillis : (Number(fresh.humanVerifiedAt) || 0),
+        updatedAt: Date.now()
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${fresh.userKey}.json`), this._userAccountToJson(updated));
+      return { account: putStatus === 'ONLINE' ? updated : null, status: putStatus };
+    },
+
     async resetUserScore(userKey, baseUrl = this.DEFAULT_BASE_URL) {
       const { account: fresh, status: getStatus } = await this.fetchUserByKey(userKey, baseUrl);
       if (getStatus !== 'ONLINE' || !fresh) {
@@ -1303,6 +1324,21 @@
         teamCorrect: 0,
         teamQuestions: 0,
         teamGamesPlayed: 0,
+        updatedAt: Date.now()
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${fresh.userKey}.json`), this._userAccountToJson(updated));
+      return { account: putStatus === 'ONLINE' ? updated : null, status: putStatus };
+    },
+
+    async recordAntiCheatEvent(userKey, incrementFlag = false, verifiedAtMillis = 0, baseUrl = this.DEFAULT_BASE_URL) {
+      const { account: fresh, status: getStatus } = await this.fetchUserByKey(userKey, baseUrl);
+      if (getStatus !== 'ONLINE' || !fresh) {
+        return { account: null, status: getStatus };
+      }
+      const updated = {
+        ...fresh,
+        antiCheatFlags: incrementFlag ? ((Number(fresh.antiCheatFlags) || 0) + 1) : (Number(fresh.antiCheatFlags) || 0),
+        humanVerifiedAt: verifiedAtMillis > 0 ? verifiedAtMillis : (Number(fresh.humanVerifiedAt) || 0),
         updatedAt: Date.now()
       };
       const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${fresh.userKey}.json`), this._userAccountToJson(updated));
@@ -1746,7 +1782,9 @@
       updatedAt: 0,
       resetCodeHash: '',
       resetCodeExpiresAt: 0,
-      resetRequestedAt: 0
+      resetRequestedAt: 0,
+      antiCheatFlags: 0,
+      humanVerifiedAt: 0
     };
   }
 
@@ -2079,6 +2117,121 @@
     }
   };
 
+  // --- 7. Anti-Cheat & Human Verification Engine ---
+  const AntiCheatEngine = {
+    FAST_ANSWER_THRESHOLD_MS: 2000,
+    ULTRA_FAST_CORRECT_MS: 1100,
+    FAST_STREAK_TRIGGER: 2,
+    TOTAL_FAST_TRIGGER: 3,
+    ROUND_AVG_THRESHOLD_MS: 2500,
+    MIN_SLIDER_DRAG_DURATION_MS: 350,
+    MIN_SLIDER_STEPS: 4,
+    MAX_ATTEMPTS: 3,
+    CODE_ALPHABET: '23456789ABCDEFGHJKLMNPQRSTUVWXYZ',
+
+    generateChallenge(rngFn = Math.random) {
+      let code = '';
+      for (let i = 0; i < 5; i++) {
+        code += this.CODE_ALPHABET[Math.floor(rngFn() * this.CODE_ALPHABET.length)];
+      }
+      const targetMin = 22 + Math.floor(rngFn() * 47); // 22..68
+      const targetMax = targetMin + 14;
+      const seed = 100000 + Math.floor(rngFn() * 899999);
+      return { code, sliderTargetMin: targetMin, sliderTargetMax: targetMax, seed };
+    },
+
+    verifyCodeInput(expectedCode, userInput) {
+      const cleanExpected = String(expectedCode || '').trim().toUpperCase();
+      const cleanUser = String(userInput || '').trim().toUpperCase();
+      return cleanExpected.length === 5 && cleanExpected === cleanUser;
+    },
+
+    verifySliderGesture(valuePercent, targetMin, targetMax, dragDurationMs, moveSteps) {
+      const pct = Number(valuePercent);
+      return pct >= targetMin &&
+        pct <= targetMax &&
+        Number(dragDurationMs) >= this.MIN_SLIDER_DRAG_DURATION_MS &&
+        Number(moveSteps) >= this.MIN_SLIDER_STEPS;
+    },
+
+    createSpeedTracker() {
+      return {
+        responseTimesMs: [],
+        consecutiveFastCount: 0,
+        totalFastCount: 0,
+        triggersCount: 0,
+        verificationsPassed: 0,
+        blockedByAntiCheat: false
+      };
+    },
+
+    recordAnswerTiming(tracker, responseTimeMs, isCorrect, questionIndex) {
+      const base = tracker || this.createSpeedTracker();
+      const safeMs = Math.max(0, Number(responseTimeMs) || 0);
+      const times = [...base.responseTimesMs, safeMs];
+      const isFast = safeMs < this.FAST_ANSWER_THRESHOLD_MS;
+      const newStreak = isFast ? base.consecutiveFastCount + 1 : 0;
+      const newTotalFast = isFast ? base.totalFastCount + 1 : base.totalFastCount;
+
+      if (base.blockedByAntiCheat) {
+        return {
+          updatedTracker: {
+            ...base,
+            responseTimesMs: times,
+            consecutiveFastCount: newStreak,
+            totalFastCount: newTotalFast
+          },
+          shouldTriggerCheck: false,
+          reason: ''
+        };
+      }
+
+      const ultraFastCorrect = questionIndex >= 1 && !!isCorrect && safeMs < this.ULTRA_FAST_CORRECT_MS;
+      const fastStreak = newStreak >= this.FAST_STREAK_TRIGGER;
+      const fastTotalMultiple = isFast && newTotalFast >= this.TOTAL_FAST_TRIGGER && (newTotalFast % this.TOTAL_FAST_TRIGGER === 0);
+
+      if (!ultraFastCorrect && !fastStreak && !fastTotalMultiple) {
+        return {
+          updatedTracker: {
+            ...base,
+            responseTimesMs: times,
+            consecutiveFastCount: newStreak,
+            totalFastCount: newTotalFast
+          },
+          shouldTriggerCheck: false,
+          reason: ''
+        };
+      }
+
+      const reason = ultraFastCorrect
+        ? 'Ungewöhnlich schnelle richtige Antwort (< 1,1 s). Bitte bestätige kurz, dass ein Mensch antwortet.'
+        : fastStreak
+          ? 'Mehrere Antworten in Folge unter 2 Sekunden erkannt – kurze Mensch-oder-Maschine-Prüfung.'
+          : 'Viele sehr schnelle Antworten erkannt – kurze Mensch-oder-Maschine-Prüfung.';
+
+      return {
+        updatedTracker: {
+          ...base,
+          responseTimesMs: times,
+          consecutiveFastCount: 0,
+          totalFastCount: newTotalFast,
+          triggersCount: base.triggersCount + 1
+        },
+        shouldTriggerCheck: true,
+        reason
+      };
+    },
+
+    requiresEndOfRoundCheck(tracker, correctCount, totalQuestions) {
+      if (!tracker || tracker.blockedByAntiCheat || tracker.verificationsPassed > 0) return false;
+      if (totalQuestions < 4 || correctCount * 2 < totalQuestions) return false;
+      if (!tracker.responseTimesMs || tracker.responseTimesMs.length === 0) return false;
+      const sum = tracker.responseTimesMs.reduce((a, b) => a + b, 0);
+      const avgMs = sum / tracker.responseTimesMs.length;
+      return avgMs < this.ROUND_AVG_THRESHOLD_MS;
+    }
+  };
+
   global.ThermoEngines = {
     javaStringHashCode,
     KotlinXorWowRandom,
@@ -2088,6 +2241,7 @@
     GamificationEngine,
     SpacedRepetitionEngine,
     ChallengeEngine,
+    AntiCheatEngine,
     HighscoreServerClient,
     ProgressStore
   };

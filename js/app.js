@@ -19,6 +19,7 @@
     GamificationEngine,
     SpacedRepetitionEngine,
     ChallengeEngine,
+    AntiCheatEngine,
     HighscoreServerClient,
     ProgressStore
   } = window.ThermoEngines;
@@ -64,6 +65,7 @@
       resetCode: '',
       resetNewPassword: '',
       resetStep: 'REQUEST', // REQUEST | CODE
+      regHumanVerified: false,
       busy: false,
       error: null,
       info: null,
@@ -119,6 +121,7 @@
     state.authUi.teamMode = teamModeOverride || (hasTeam ? 'JOIN' : 'NONE');
     if (editingOverride !== null) state.authUi.editingProfile = editingOverride;
     if (!isReg) state.authUi.editingProfile = false;
+    state.authUi.regHumanVerified = false;
     state.authUi.error = null;
     state.authUi.info = null;
     state.authUi.busy = false;
@@ -409,6 +412,8 @@
       questions,
       seed,
       startedAtMillis: Date.now(),
+      questionShownAtMillis: Date.now(),
+      speedTracker: AntiCheatEngine.createSpeedTracker(),
       currentIndex: 0,
       selectedDisplayIdx: null,
       showHint: false,
@@ -578,12 +583,39 @@
     const { summary } = SpacedRepetitionEngine.updateMastery(prevMastery, attempt, getTodayEpochDay());
     qz.lastMasteryUpdate = summary;
 
+    const responseTimeMs = Date.now() - (qz.questionShownAtMillis || Date.now());
+    const speedDecision = AntiCheatEngine.recordAnswerTiming(qz.speedTracker, responseTimeMs, isCorrect, qz.currentIndex);
+    qz.speedTracker = speedDecision.updatedTracker;
     render();
+
+    if (speedDecision.shouldTriggerCheck) {
+      openHumanVerificationModal({
+        title: 'Mensch-oder-Maschine-Prüfung',
+        reason: speedDecision.reason,
+        onVerified: () => {
+          if (state.quiz && state.quiz.speedTracker) {
+            state.quiz.speedTracker.verificationsPassed += 1;
+          }
+          showToast('Bestätigt! Du kannst weiterspielen ✓');
+        },
+        onFailed: () => {
+          if (state.quiz && state.quiz.speedTracker) {
+            state.quiz.speedTracker.blockedByAntiCheat = true;
+          }
+          showToast('Mensch-Prüfung nicht bestanden – Highscore für diese Runde ausgesetzt.');
+          render();
+        }
+      });
+    }
   }
 
   async function finishCurrentQuiz() {
     const qz = state.quiz;
     if (!qz) return;
+    const tracker = qz.speedTracker || AntiCheatEngine.createSpeedTracker();
+    const antiCheatBlocked = !!tracker.blockedByAntiCheat;
+    const antiCheatTriggers = Number(tracker.triggersCount) || 0;
+    const humanVerifiedInSession = (Number(tracker.verificationsPassed) || 0) > 0;
 
     // Pass-and-Play turn completion
     if (qz.isPassAndPlay && state.passAndPlay) {
@@ -593,7 +625,7 @@
       const correct = qz.attempts.filter((a) => a.isCorrect).length;
       const total = qz.questions.length;
       const grade = GamificationEngine.calculateUniversityGrade(correct, total);
-      const score = ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo);
+      const score = antiCheatBlocked ? 0 : ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo);
 
       pnp.results.push({
         playerName: activeName,
@@ -612,13 +644,28 @@
         avatarBase64: activeAvatar
       });
 
-      if (pnp.currentPlayerIndex === 0 && ProgressStore.isAccountRegistered(state.account) && score > 0) {
-        HighscoreServerClient.creditUserScore(state.account.userKey, score, correct, total, SERVER_URL).then((res) => {
-          if (res.status === 'ONLINE' && res.account) {
-            setSavedAccount(res.account);
-            render();
-          }
-        }).catch(() => {});
+      if (pnp.currentPlayerIndex === 0 && ProgressStore.isAccountRegistered(state.account)) {
+        if (!antiCheatBlocked && score > 0) {
+          HighscoreServerClient.creditUserScore(state.account.userKey, score, correct, total, SERVER_URL).then((res) => {
+            if (res.status === 'ONLINE' && res.account) {
+              setSavedAccount(res.account);
+              render();
+            }
+          }).catch(() => {});
+        }
+        if (antiCheatBlocked || antiCheatTriggers > 0) {
+          HighscoreServerClient.recordAntiCheatEvent(
+            state.account.userKey,
+            true,
+            (humanVerifiedInSession && !antiCheatBlocked) ? Date.now() : 0,
+            SERVER_URL
+          ).then((res) => {
+            if (res.status === 'ONLINE' && res.account) {
+              setSavedAccount(res.account);
+              render();
+            }
+          }).catch(() => {});
+        }
       }
 
       state.quiz = null;
@@ -674,7 +721,7 @@
 
     const onlineCtx = qz.onlineChallenge;
     if (onlineCtx) {
-      const score = ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo);
+      const score = antiCheatBlocked ? 0 : ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo);
       const cleanTeam = ChallengeEngine.normalizeTeamName(onlineCtx.teamName);
       const entryId = ChallengeEngine.generateEntryId();
       const nowMillis = Date.now();
@@ -696,14 +743,19 @@
       };
       const roomEntry = { ...globalEntry, roomCode: onlineCtx.roomCode };
 
-      ProgressStore.saveLocalChallengeEntry(globalEntry);
-      if (!onlineCtx.isOpenTeamChallenge) {
-        ProgressStore.saveLocalChallengeEntry(roomEntry);
+      if (!antiCheatBlocked) {
+        ProgressStore.saveLocalChallengeEntry(globalEntry);
+        if (!onlineCtx.isOpenTeamChallenge) {
+          ProgressStore.saveLocalChallengeEntry(roomEntry);
+        }
       }
 
       const localKey = onlineCtx.isOpenTeamChallenge ? 'GLOBAL' : onlineCtx.roomCode;
       const initialLocalRaw = ProgressStore.loadRawLocalEntriesForRoom(localKey);
       const tf = ChallengeEngine.TOPIC_FILTERS.find((t) => t.id === onlineCtx.topicFilter) || ChallengeEngine.TOPIC_FILTERS[0];
+      const blockedNotice = antiCheatBlocked
+        ? 'Anti-Cheat: Highscore-Wertung für diese Runde ausgesetzt (Mensch-Prüfung nicht bestanden).'
+        : null;
       state.challengeResult = {
         title: onlineCtx.isOpenTeamChallenge
           ? `Offene Team-Challenge (${tf.shortLabel})`
@@ -716,22 +768,34 @@
         rawTeamEntries: initialLocalRaw,
         teamStandingsOverride: null,
         syncStatus: 'LOADING',
-        syncMessage: null,
+        syncMessage: blockedNotice,
         expandedTeamKey: null
       };
       window.scrollTo(0, 0);
       render();
 
       const accKey = onlineCtx.userKey || state.account.userKey;
-      const creditRes = (accKey && score > 0)
+      const creditRes = (!antiCheatBlocked && accKey && score > 0)
         ? await HighscoreServerClient.creditUserScore(accKey, score, correct, total, SERVER_URL)
         : { account: null, status: 'IDLE' };
       if (creditRes.account && creditRes.account.userKey === state.account.userKey) {
         setSavedAccount(creditRes.account);
       }
 
-      const globalStatus = await HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL);
-      const postStatus = !onlineCtx.isOpenTeamChallenge
+      if ((antiCheatBlocked || antiCheatTriggers > 0) && accKey) {
+        const flagRes = await HighscoreServerClient.recordAntiCheatEvent(
+          accKey,
+          true,
+          (humanVerifiedInSession && !antiCheatBlocked) ? Date.now() : 0,
+          SERVER_URL
+        );
+        if (flagRes.account && flagRes.account.userKey === state.account.userKey) {
+          setSavedAccount(flagRes.account);
+        }
+      }
+
+      const globalStatus = antiCheatBlocked ? 'ONLINE' : await HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL);
+      const postStatus = (!antiCheatBlocked && !onlineCtx.isOpenTeamChallenge)
         ? await HighscoreServerClient.postChallengeScore(roomEntry, SERVER_URL)
         : globalStatus;
 
@@ -741,7 +805,7 @@
           state.challengeResult.rankedEntries = ChallengeEngine.buildLeaderboardFromUsers(usersRes.users);
           state.challengeResult.teamStandingsOverride = ChallengeEngine.buildTeamStandingsFromUsers(usersRes.users);
           state.challengeResult.syncStatus = (creditRes.status === 'ONLINE' || postStatus === 'ONLINE') ? 'ONLINE' : usersRes.status;
-          state.challengeResult.syncMessage = null;
+          state.challengeResult.syncMessage = blockedNotice;
           render();
           return;
         }
@@ -756,13 +820,13 @@
         state.challengeResult.rankedEntries = ChallengeEngine.aggregatePlayerStandings(mergedRaw);
         state.challengeResult.rawTeamEntries = mergedRaw;
         state.challengeResult.syncStatus = postStatus === 'ONLINE' ? remote.status : postStatus;
-        state.challengeResult.syncMessage = remote.message;
+        state.challengeResult.syncMessage = blockedNotice || remote.message;
         render();
       }
       return;
     }
 
-    const roundScore = correct > 0
+    const roundScore = (correct > 0 && !antiCheatBlocked)
       ? ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo)
       : 0;
     const isReg = ProgressStore.isAccountRegistered(state.account);
@@ -770,7 +834,7 @@
     let syncStatus = 'IDLE';
     let entryId = '';
 
-    if (correct > 0 && roundScore > 0 && isReg) {
+    if (!antiCheatBlocked && correct > 0 && roundScore > 0 && isReg) {
       const gradeForBoard = uniGrade || GamificationEngine.calculateUniversityGrade(correct, total);
       const cleanTeam = ProgressStore.accountHasTeam(state.account)
         ? ChallengeEngine.normalizeTeamName(state.account.teamName)
@@ -797,16 +861,22 @@
       syncStatus = 'LOADING';
       Promise.all([
         HighscoreServerClient.creditUserScore(state.account.userKey, roundScore, correct, total, SERVER_URL),
-        HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL)
-      ]).then(([creditRes, legacySt]) => {
-        if (creditRes.account) {
-          setSavedAccount(creditRes.account);
-        }
+        HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL),
+        antiCheatTriggers > 0
+          ? HighscoreServerClient.recordAntiCheatEvent(state.account.userKey, true, humanVerifiedInSession ? Date.now() : 0, SERVER_URL)
+          : Promise.resolve({ account: null })
+      ]).then(([creditRes, legacySt, flagRes]) => {
+        if (flagRes && flagRes.account) setSavedAccount(flagRes.account);
+        else if (creditRes.account) setSavedAccount(creditRes.account);
         if (state.result && state.result.entryId === entryId) {
           state.result.syncStatus = creditRes.status === 'ONLINE' ? 'ONLINE' : legacySt;
           render();
         }
       });
+    } else if (antiCheatBlocked && isReg) {
+      HighscoreServerClient.recordAntiCheatEvent(state.account.userKey, true, 0, SERVER_URL).then((res) => {
+        if (res.account) setSavedAccount(res.account);
+      }).catch(() => {});
     }
 
     state.result = {
@@ -826,7 +896,8 @@
       roundScore,
       autoSubmitted,
       syncStatus,
-      entryId
+      entryId,
+      antiCheatBlocked
     };
     window.scrollTo(0, 0);
     render();
@@ -931,7 +1002,168 @@
   }
 
   function closeInfoModal() {
-    document.getElementById('info-modal').classList.add('hidden');
+    const modal = document.getElementById('info-modal');
+    if (modal) {
+      delete modal.dataset.locked;
+      modal.classList.add('hidden');
+    }
+  }
+
+  function openHumanVerificationModal({ title = 'Mensch-Überprüfung', reason = '', onVerified, onFailed }) {
+    const modal = document.getElementById('info-modal');
+    const sheet = document.getElementById('info-modal-content');
+    modal.dataset.locked = '1';
+    let challenge = AntiCheatEngine.generateChallenge();
+    let failedAttempts = 0;
+    let dragStartMs = 0;
+    let dragDurationMs = 0;
+    let moveSteps = 0;
+
+    function drawDistortedCaptchaCanvas(canvasEl, ch) {
+      if (!canvasEl) return;
+      const ctx = canvasEl.getContext('2d');
+      const w = canvasEl.width;
+      const h = canvasEl.height;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = '#F8FAFC';
+      ctx.fillRect(0, 0, w, h);
+
+      let s = ch.seed | 0;
+      const rand = () => {
+        s = (s * 1664525 + 1013904223) | 0;
+        return ((s >>> 0) / 4294967296);
+      };
+
+      const lineColors = ['rgba(148,163,184,0.65)', 'rgba(56,189,248,0.6)', 'rgba(251,146,60,0.55)'];
+      for (let i = 0; i < 6; i++) {
+        ctx.strokeStyle = lineColors[i % lineColors.length];
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(rand() * w, rand() * h);
+        ctx.lineTo(rand() * w, rand() * h);
+        ctx.stroke();
+      }
+      for (let i = 0; i < 36; i++) {
+        ctx.fillStyle = 'rgba(100,116,139,0.38)';
+        ctx.beginPath();
+        ctx.arc(rand() * w, rand() * h, 1.4 + rand() * 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const charColors = ['#002B49', '#0080A4', '#B45309', '#1E293B'];
+      const stepX = w / (ch.code.length + 1);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = 'bold 30px monospace';
+      for (let idx = 0; idx < ch.code.length; idx++) {
+        ctx.save();
+        const cx = stepX * (idx + 1) + (rand() - 0.5) * 6;
+        const cy = h * 0.52 + (rand() - 0.5) * 10;
+        const angle = (rand() * 34 - 17) * (Math.PI / 180);
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+        ctx.fillStyle = charColors[Math.floor(rand() * charColors.length)];
+        ctx.fillText(ch.code[idx], 0, 0);
+        ctx.restore();
+      }
+    }
+
+    function renderCheckContent(errorText = '') {
+      dragStartMs = 0;
+      dragDurationMs = 0;
+      moveSteps = 0;
+      sheet.innerHTML = `
+        <div class="row-between">
+          <div style="font-size:17px;font-weight:800;">🛡️ ${escapeHtml(title)}</div>
+        </div>
+        <div class="text-sm text-muted">${escapeHtml(reason)}</div>
+
+        <div class="captcha-wrap">
+          <canvas id="human-captcha-canvas" class="captcha-canvas" width="280" height="72"></canvas>
+          <button class="btn-icon" id="human-refresh-btn" title="Neues Bild">↻</button>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="human-code-input">Sicherheitscode (5 Zeichen) *</label>
+          <input id="human-code-input" class="text-input" maxlength="5" placeholder="z. B. K7P3M" style="text-transform:uppercase;font-weight:800;letter-spacing:0.15em;">
+        </div>
+
+        <div>
+          <div class="row-between text-xs fw-bold" style="margin-bottom:5px;">
+            <span>Regler in grünen Bereich ziehen (${challenge.sliderTargetMin}–${challenge.sliderTargetMax} %):</span>
+            <span id="human-slider-pct" style="color:var(--cyan);">10 %</span>
+          </div>
+          <div class="slider-zone-bar">
+            <div class="slider-target-zone" style="left:${challenge.sliderTargetMin}%;width:${challenge.sliderTargetMax - challenge.sliderTargetMin}%;"></div>
+          </div>
+          <input id="human-slider" type="range" min="0" max="100" value="10" class="human-range">
+        </div>
+
+        ${errorText ? `<div class="field-error">${escapeHtml(errorText)}</div>` : ''}
+
+        <div class="row" style="justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button class="btn btn-outline" id="human-cancel-btn">Abbrechen</button>
+          <button class="btn btn-orange" id="human-verify-btn">Ich bin ein Mensch ✓</button>
+        </div>
+      `;
+
+      drawDistortedCaptchaCanvas(document.getElementById('human-captcha-canvas'), challenge);
+
+      document.getElementById('human-refresh-btn').onclick = () => {
+        challenge = AntiCheatEngine.generateChallenge();
+        renderCheckContent('');
+      };
+
+      const sliderEl = document.getElementById('human-slider');
+      const pctEl = document.getElementById('human-slider-pct');
+      sliderEl.oninput = () => {
+        const now = Date.now();
+        if (dragStartMs === 0) dragStartMs = now;
+        dragDurationMs = now - dragStartMs;
+        moveSteps += 1;
+        const val = Number(sliderEl.value);
+        const okZone = AntiCheatEngine.verifySliderGesture(val, challenge.sliderTargetMin, challenge.sliderTargetMax, dragDurationMs, moveSteps);
+        pctEl.textContent = okZone ? `${val} % ✓` : `${val} %`;
+        pctEl.style.color = okZone ? 'var(--emerald)' : 'var(--cyan)';
+      };
+
+      document.getElementById('human-cancel-btn').onclick = () => {
+        closeInfoModal();
+        if (onFailed) onFailed();
+      };
+
+      document.getElementById('human-verify-btn').onclick = () => {
+        const codeVal = (document.getElementById('human-code-input') || {}).value || '';
+        const sliderVal = Number((document.getElementById('human-slider') || {}).value || 0);
+        const codeOk = AntiCheatEngine.verifyCodeInput(challenge.code, codeVal);
+        const gestureOk = AntiCheatEngine.verifySliderGesture(
+          sliderVal,
+          challenge.sliderTargetMin,
+          challenge.sliderTargetMax,
+          dragDurationMs,
+          moveSteps
+        );
+        if (codeOk && gestureOk) {
+          closeInfoModal();
+          if (onVerified) onVerified();
+        } else {
+          failedAttempts += 1;
+          if (failedAttempts >= AntiCheatEngine.MAX_ATTEMPTS) {
+            closeInfoModal();
+            if (onFailed) onFailed();
+          } else {
+            const msg = !codeOk
+              ? `Code falsch – neuer Code erzeugt (Versuch ${failedAttempts}/${AntiCheatEngine.MAX_ATTEMPTS}).`
+              : `Bitte Regler langsam & natürlich in den grünen Zielbereich ziehen (${failedAttempts}/${AntiCheatEngine.MAX_ATTEMPTS}).`;
+            challenge = AntiCheatEngine.generateChallenge();
+            renderCheckContent(msg);
+          }
+        }
+      };
+    }
+
+    renderCheckContent('');
+    modal.classList.remove('hidden');
   }
 
   function showIosInstallGuideModal() {
@@ -1327,6 +1559,11 @@
       </header>
 
       <main class="screen-body no-tabs">
+        ${(qz.speedTracker && qz.speedTracker.blockedByAntiCheat) ? `
+          <div class="callout callout-coral">
+            <div class="text-xs fw-bold" style="color:var(--coral);">⚠️ Mensch-Überprüfung nicht bestanden: Highscore-Punkte für diese Runde ausgesetzt.</div>
+          </div>
+        ` : ''}
         <div class="row" style="flex-wrap:wrap;gap:6px;">
           <span class="badge-pill" style="background:rgba(0,128,164,0.13);color:${dCol};">${escapeHtml(diff ? diff.shortLabel : question.difficulty)}</span>
           <span class="badge-pill" style="background:var(--surface-alt);color:var(--text-muted);">${escapeHtml(question.categoryTag)}</span>
@@ -1612,6 +1849,12 @@
 
           ${renderTeamSelectorFragmentHtml(effectiveTeamMode, requireTeam)}
 
+          ${state.authUi.regHumanVerified ? `
+            <div class="human-verified-pill">✓ Als Mensch bestätigt (Anti-Bot-Schutz)</div>
+          ` : `
+            <button class="btn btn-outline btn-full" id="auth-reg-human-btn">🛡️ Ich bin ein Mensch (Überprüfung starten) *</button>
+          `}
+
           ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
           <button class="btn btn-orange btn-full" id="auth-register-submit" data-require-team="${requireTeam ? '1' : '0'}" ${state.authUi.busy ? 'disabled' : ''}>
             ${state.authUi.busy ? '⟳ Erstelle Account…' : (submitLabel || 'Account erstellen & anmelden')}
@@ -1693,7 +1936,12 @@
           </div>
         ` : ''}
 
-        ${r.correctAnswers > 0 && r.roundScore > 0 ? (
+        ${r.antiCheatBlocked ? `
+          <div class="callout callout-coral">
+            <div class="callout-label">⚠️ Highscore-Wertung ausgesetzt</div>
+            <div class="text-sm">Die Mensch-oder-Maschine-Überprüfung wurde nicht bestanden (zu schnelle Antworten / abgebrochen). Für diese Runde werden keine Highscore-Punkte gutgeschrieben.</div>
+          </div>
+        ` : (r.correctAnswers > 0 && r.roundScore > 0 ? (
           r.autoSubmitted ? `
             <section class="card col" style="gap:10px;border-color:rgba(5,150,105,0.45);background:rgba(5,150,105,0.06);">
               <div class="fw-extra" style="color:var(--emerald);">✓ +${r.roundScore} Punkte auf dein Highscore-Konto gebucht!</div>
@@ -1717,7 +1965,7 @@
               })}
             </div>
           `
-        ) : ''}
+        ) : '')}
 
         <div class="chapter-actions">
           <button class="btn btn-outline" id="res-retry">↻ Nochmal</button>
@@ -2475,6 +2723,7 @@
                   <div class="row" style="gap:6px;flex-wrap:wrap;">
                     <span class="fw-extra">${escapeHtml(u.username)}</span>
                     ${u.role === 'superadmin' ? '<span class="badge-super">SUPER-USER</span>' : ''}
+                    ${(u.antiCheatFlags || 0) > 0 ? `<span class="badge-cheat">⚠️ ${u.antiCheatFlags} Anti-Cheat</span>` : ''}
                     ${isPending ? '<span class="badge-warn">Passwort-Reset angefordert</span>' : ''}
                   </div>
                   <div class="text-xs text-muted">${escapeHtml(full)} · Matr.: <b>${escapeHtml(u.matriculationNumber || '–')}</b></div>
@@ -2689,6 +2938,7 @@
       quizNext.onclick = () => {
         if (state.quiz.currentIndex + 1 < state.quiz.questions.length) {
           state.quiz.currentIndex += 1;
+          state.quiz.questionShownAtMillis = Date.now();
           state.quiz.selectedDisplayIdx = null;
           state.quiz.showHint = false;
           state.quiz.lastEarnedXp = 0;
@@ -2696,7 +2946,28 @@
           window.scrollTo(0, 0);
           render();
         } else {
-          finishCurrentQuiz();
+          const correctTotal = state.quiz.attempts.filter((a) => a.isCorrect).length;
+          if (AntiCheatEngine.requiresEndOfRoundCheck(state.quiz.speedTracker, correctTotal, state.quiz.questions.length)) {
+            state.quiz.speedTracker.triggersCount += 1;
+            openHumanVerificationModal({
+              title: 'Mensch-oder-Maschine-Prüfung',
+              reason: 'Auffällig schnelle Gesamtrunde – bitte kurz bestätigen, dass ein Mensch spielt.',
+              onVerified: () => {
+                if (state.quiz && state.quiz.speedTracker) {
+                  state.quiz.speedTracker.verificationsPassed += 1;
+                }
+                finishCurrentQuiz();
+              },
+              onFailed: () => {
+                if (state.quiz && state.quiz.speedTracker) {
+                  state.quiz.speedTracker.blockedByAntiCheat = true;
+                }
+                finishCurrentQuiz();
+              }
+            });
+          } else {
+            finishCurrentQuiz();
+          }
         }
       };
     }
@@ -3141,6 +3412,26 @@
       };
     }
 
+    const authRegHumanBtn = root.querySelector('#auth-reg-human-btn');
+    if (authRegHumanBtn) {
+      authRegHumanBtn.onclick = () => {
+        openHumanVerificationModal({
+          title: 'Mensch-Überprüfung',
+          reason: 'Zum Schutz gegen KI-Bots und Spam: Gib den Sicherheitscode ein und ziehe den Regler in den grünen Bereich.',
+          onVerified: () => {
+            state.authUi.regHumanVerified = true;
+            state.authUi.error = null;
+            render();
+          },
+          onFailed: () => {
+            state.authUi.regHumanVerified = false;
+            state.authUi.error = 'Mensch-Überprüfung nicht bestanden. Bitte erneut versuchen.';
+            render();
+          }
+        });
+      };
+    }
+
     const authRegisterSubmit = root.querySelector('#auth-register-submit');
     if (authRegisterSubmit) {
       authRegisterSubmit.onclick = async () => {
@@ -3164,6 +3455,11 @@
         }
         if (!ChallengeEngine.isValidPassword(state.authUi.password)) {
           state.authUi.error = 'Das Passwort muss mindestens 6 Zeichen lang sein.';
+          render();
+          return;
+        }
+        if (!state.authUi.regHumanVerified) {
+          state.authUi.error = 'Bitte bestätige zuerst „Ich bin ein Mensch“.';
           render();
           return;
         }
@@ -3604,7 +3900,8 @@
       if (e.target.id === 'diagram-modal') closeDiagramModal();
     });
     document.getElementById('info-modal').addEventListener('click', (e) => {
-      if (e.target.id === 'info-modal') closeInfoModal();
+      const m = document.getElementById('info-modal');
+      if (e.target.id === 'info-modal' && m.dataset.locked !== '1') closeInfoModal();
     });
 
     // Online / Offline listeners
