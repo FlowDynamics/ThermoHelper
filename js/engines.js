@@ -72,6 +72,72 @@
     return copy;
   }
 
+  // --- Synchronous Pure-JS SHA-256 (UTF-8 -> lowercase hex, identical to Java MessageDigest("SHA-256")) ---
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]);
+
+  function utf8Bytes(str) {
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(String(str));
+    }
+    const encoded = unescape(encodeURIComponent(String(str)));
+    const out = new Uint8Array(encoded.length);
+    for (let i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
+    return out;
+  }
+
+  function sha256Hex(str) {
+    const bytes = utf8Bytes(str);
+    const bitLen = bytes.length * 8;
+    const padLen = ((bytes.length + 9 + 63) >> 6) << 6;
+    const msg = new Uint8Array(padLen);
+    msg.set(bytes);
+    msg[bytes.length] = 0x80;
+    const dv = new DataView(msg.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+    for (let offset = 0; offset < padLen; offset += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(offset + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        const ch = (e & f) ^ ((~e) & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
+        const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + temp1) | 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+    }
+
+    return [h0, h1, h2, h3, h4, h5, h6, h7]
+      .map((v) => (v >>> 0).toString(16).padStart(8, '0'))
+      .join('');
+  }
+
   // --- Date helpers ---
   function getTodayKey() {
     const d = new Date();
@@ -442,12 +508,69 @@
       return String(raw || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 14);
     },
 
+    normalizeNamePart(raw) {
+      return String(raw || '').trim().replace(/[|\r\n]/g, ' ').replace(/\s+/g, ' ').slice(0, 24);
+    },
+
+    isValidNamePart(raw) {
+      const norm = this.normalizeNamePart(raw);
+      if (norm.length < 2) return false;
+      const letters = norm.match(/\p{L}/gu);
+      return !!letters && letters.length >= 2;
+    },
+
+    buildFullName(firstName, lastName) {
+      const first = this.normalizeNamePart(firstName);
+      const last = this.normalizeNamePart(lastName);
+      return (first && last) ? `${first} ${last}` : '';
+    },
+
+    isValidFullName(firstName, lastName) {
+      return this.isValidNamePart(firstName) && this.isValidNamePart(lastName);
+    },
+
     normalizePlayerName(raw) {
-      return String(raw || '').trim().replace(/[|\r\n]/g, ' ').replace(/\s+/g, ' ').slice(0, 20);
+      return String(raw || '').trim().replace(/[|\r\n]/g, ' ').replace(/\s+/g, ' ').slice(0, 50);
     },
 
     normalizeTeamName(raw) {
-      return String(raw || '').trim().replace(/[|\r\n]/g, ' ').replace(/\s+/g, ' ').slice(0, 22);
+      return String(raw || '').trim().replace(/[|\r\n]/g, ' ').replace(/\s+/g, ' ').slice(0, 28);
+    },
+
+    normalizeTeamKey(raw) {
+      return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16);
+    },
+
+    isValidTeamKey(raw) {
+      return this.normalizeTeamKey(raw).length >= 4;
+    },
+
+    generateTeamKey() {
+      const num = 1000 + Math.floor(Math.random() * 9000);
+      return `WIB-${num}`;
+    },
+
+    teamSlug(teamName) {
+      return this.normalizeTeamName(teamName)
+        .toLowerCase()
+        .replace(/ä/g, 'ae')
+        .replace(/ö/g, 'oe')
+        .replace(/ü/g, 'ue')
+        .replace(/ß/g, 'ss')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40)
+        .replace(/^-+|-+$/g, '');
+    },
+
+    hashTeamKey(teamSlug, rawTeamKey) {
+      const payload = `${String(teamSlug || '').trim().toLowerCase()}:${this.normalizeTeamKey(rawTeamKey)}`;
+      return sha256Hex(payload);
+    },
+
+    generateEntryId() {
+      const rand = 100000 + Math.floor(Math.random() * 900000);
+      return `${Date.now()}_${rand}`;
     },
 
     generateRoomCode() {
@@ -480,16 +603,13 @@
       return kotlinShuffle(pool, rng).slice(0, count);
     },
 
-    calculateChallengeScore(correctCount, totalQuestions, maxCombo, durationSeconds) {
+    calculateChallengeScore(correctCount, totalQuestions, maxCombo, _durationSeconds = 0) {
       if (correctCount <= 0 || totalQuestions <= 0) return 0;
       const base = correctCount * 100;
       const ratio = correctCount / totalQuestions;
       const accuracyBonus = correctCount === totalQuestions ? 150 : (ratio >= 0.8 ? 75 : 0);
       const comboBonus = maxCombo * 15;
-      const clampedDur = Math.max(1, durationSeconds);
-      const rawSpeed = Math.max(0, Math.min(120, 120 - Math.floor(clampedDur / 3)));
-      const speedBonus = Math.round(rawSpeed * ratio);
-      return base + accuracyBonus + comboBonus + speedBonus;
+      return base + accuracyBonus + comboBonus;
     },
 
     entryAccuracyPercent(entry) {
@@ -497,11 +617,84 @@
       return Math.floor((entry.correctCount / entry.totalQuestions) * 100);
     },
 
-    rankEntries(entries, deduplicateByName = true) {
-      const sorted = entries.slice().sort((a, b) => {
+    deduplicateRawEntries(entries) {
+      const seen = new Set();
+      return (entries || []).filter((e) => {
+        if (!e) return false;
+        const eid = String(e.entryId || '').trim();
+        const key = eid
+          ? `id:${eid}`
+          : `sig:${String(e.playerName || '').trim().toLowerCase()}|${e.timestampMillis || 0}|${e.score || 0}|${e.correctCount || 0}|${e.totalQuestions || 0}|${this.normalizeTeamName(e.teamName).toLowerCase()}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    },
+
+    aggregatePlayerStandings(entries) {
+      const uniqueRaw = this.deduplicateRawEntries(entries)
+        .map((e) => ({
+          ...e,
+          playerName: this.normalizePlayerName(e.playerName),
+          teamName: this.normalizeTeamName(e.teamName)
+        }))
+        .filter((e) => e.playerName.length > 0);
+
+      const groups = new Map();
+      for (const e of uniqueRaw) {
+        const key = e.playerName.toLowerCase();
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(e);
+      }
+
+      const aggregated = [];
+      for (const group of groups.values()) {
+        const sortedByTime = group.slice().sort((a, b) => (b.timestampMillis || 0) - (a.timestampMillis || 0));
+        const latest = sortedByTime[0];
+        const displayName = latest.playerName;
+        const latestTeamEntry = sortedByTime.find((x) => x.teamName.length > 0);
+        const latestTeam = latestTeamEntry ? latestTeamEntry.teamName : '';
+        const totalScore = group.reduce((s, x) => s + (Number(x.score) || 0), 0);
+        const totalCorrect = group.reduce((s, x) => s + (Number(x.correctCount) || 0), 0);
+        const totalQuestions = group.reduce((s, x) => s + Math.max(1, Number(x.totalQuestions) || 1), 0);
+        const gamesPlayed = group.reduce((s, x) => s + Math.max(1, Number(x.gamesPlayed) || 1), 0);
+        const gradeText = GamificationEngine.calculateUniversityGrade(totalCorrect, totalQuestions).grade;
+
+        aggregated.push({
+          playerName: displayName,
+          correctCount: totalCorrect,
+          totalQuestions,
+          score: totalScore,
+          gradeText,
+          durationSeconds: 0,
+          timestampMillis: latest.timestampMillis || 0,
+          roomCode: latest.roomCode || 'GLOBAL',
+          teamName: latestTeam,
+          entryId: '',
+          gamesPlayed,
+          gameMode: ''
+        });
+      }
+
+      aggregated.sort((a, b) => {
         if (b.score !== a.score) return b.score - a.score;
         if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
-        if (a.durationSeconds !== b.durationSeconds) return a.durationSeconds - b.durationSeconds;
+        const accA = this.entryAccuracyPercent(a);
+        const accB = this.entryAccuracyPercent(b);
+        if (accB !== accA) return accB - accA;
+        if (b.gamesPlayed !== a.gamesPlayed) return b.gamesPlayed - a.gamesPlayed;
+        return a.playerName.toLowerCase().localeCompare(b.playerName.toLowerCase());
+      });
+
+      return aggregated;
+    },
+
+    rankEntries(entries, deduplicateByName = true) {
+      const sorted = (entries || []).slice().sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
+        const accDiff = this.entryAccuracyPercent(b) - this.entryAccuracyPercent(a);
+        if (accDiff !== 0) return accDiff;
         return (a.timestampMillis || 0) - (b.timestampMillis || 0);
       });
       if (!deduplicateByName) return sorted;
@@ -515,69 +708,67 @@
       });
     },
 
-    aggregateTeamStandings(entries, mode = 'TOTAL_SCORE') {
+    aggregateTeamStandings(entries, _mode = 'TOTAL_SCORE') {
       const groups = new Map();
-      for (const raw of entries) {
+      for (const raw of this.deduplicateRawEntries(entries)) {
         const cleanTeam = this.normalizeTeamName(raw.teamName);
-        if (!cleanTeam) continue;
-        const key = cleanTeam.toLowerCase();
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push({ ...raw, teamName: cleanTeam });
+        const slug = this.teamSlug(cleanTeam);
+        if (!cleanTeam || !slug) continue;
+        if (!groups.has(slug)) groups.set(slug, []);
+        groups.get(slug).push({ ...raw, teamName: cleanTeam });
       }
 
       const standings = [];
       for (const teamRaw of groups.values()) {
-        const bestPerMember = this.rankEntries(teamRaw, true);
-        if (bestPerMember.length === 0) continue;
+        const membersAggregated = this.aggregatePlayerStandings(teamRaw);
+        if (membersAggregated.length === 0) continue;
 
         const counts = new Map();
         for (const e of teamRaw) {
           counts.set(e.teamName, (counts.get(e.teamName) || 0) + 1);
         }
-        let displayTeamName = bestPerMember[0].teamName;
+        let displayTeamName = teamRaw[0].teamName;
         let maxCnt = -1;
         for (const [name, cnt] of counts.entries()) {
-          if (cnt > maxCnt) { maxCnt = cnt; displayTeamName = name; }
+          if (cnt > maxCnt || (cnt === maxCnt && name > displayTeamName)) {
+            maxCnt = cnt;
+            displayTeamName = name;
+          }
         }
 
-        const totalScore = bestPerMember.reduce((s, e) => s + e.score, 0);
-        const averageScore = Math.round(totalScore / bestPerMember.length);
-        const averageAccuracyPercent = Math.round(
-          bestPerMember.reduce((s, e) => s + this.entryAccuracyPercent(e), 0) / bestPerMember.length
-        );
-        const top = bestPerMember[0];
+        const totalScore = membersAggregated.reduce((s, e) => s + e.score, 0);
+        const totalGamesPlayed = membersAggregated.reduce((s, e) => s + (e.gamesPlayed || 1), 0);
+        const sumCorrect = membersAggregated.reduce((s, e) => s + e.correctCount, 0);
+        const sumTotal = membersAggregated.reduce((s, e) => s + e.totalQuestions, 0);
+        const averageAccuracyPercent = sumTotal > 0 ? Math.round((sumCorrect / sumTotal) * 100) : 0;
+        const top = membersAggregated[0];
 
         standings.push({
           teamName: displayTeamName,
-          memberCount: bestPerMember.length,
+          memberCount: membersAggregated.length,
           totalScore,
-          averageScore,
           averageAccuracyPercent,
           bestMemberName: top.playerName,
           bestMemberScore: top.score,
-          members: bestPerMember
+          members: membersAggregated,
+          totalGamesPlayed
         });
       }
 
       standings.sort((a, b) => {
-        if (mode === 'AVERAGE_SCORE') {
-          if (b.averageScore !== a.averageScore) return b.averageScore - a.averageScore;
-          if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
-          if (b.memberCount !== a.memberCount) return b.memberCount - a.memberCount;
-          return a.teamName.localeCompare(b.teamName);
-        }
         if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
-        if (b.averageScore !== a.averageScore) return b.averageScore - a.averageScore;
         if (b.averageAccuracyPercent !== a.averageAccuracyPercent) return b.averageAccuracyPercent - a.averageAccuracyPercent;
-        return a.teamName.localeCompare(b.teamName);
+        if (b.memberCount !== a.memberCount) return b.memberCount - a.memberCount;
+        return a.teamName.toLowerCase().localeCompare(b.teamName.toLowerCase());
       });
 
       return standings;
     },
 
-    buildShareInviteText(roomCode, topicFilterId, questionCount, playerName, teamName = '', correctCount = null, totalQuestions = null) {
+    buildShareInviteText(roomCode, topicFilterId, questionCount, playerName, teamName = '', correctCount = null, totalQuestions = null, teamKey = '') {
       const tf = this.TOPIC_FILTERS.find((t) => t.id === topicFilterId) || this.TOPIC_FILTERS[0];
       const teamSuffix = teamName ? ` (${teamName})` : '';
+      const cleanKey = this.normalizeTeamKey(teamKey);
       const scoreLine = (correctCount != null && totalQuestions != null)
         ? `Ich habe ${correctCount}/${totalQuestions} Aufgaben richtig gelöst – schaffst du mehr? 🔥⚙️\n`
         : 'Tritt unserer Thermodynamik-Challenge (htw saar WIB21-360) bei! 🔥⚙️\n';
@@ -585,6 +776,7 @@
       if (roomCode === this.OPEN_TEAM_CHALLENGE_CODE) {
         out += 'Modus: Offene Team-Challenge für alle Teilnehmer\n';
         if (teamName) out += `Mein Team: ${teamName}\n`;
+        if (teamName && cleanKey) out += `Team-Schlüssel: ${cleanKey}\n`;
       } else {
         out += `Challenge-Code: ${roomCode}\n`;
       }
@@ -595,17 +787,23 @@
     }
   };
 
-  // --- 5. Shared Firebase Highscore Server Client (EXACT Android Backend!) ---
+  // --- 5. Shared Firebase Highscore Server Client (v2 — identical to Android!) ---
   const HighscoreServerClient = {
     DEFAULT_BASE_URL: 'https://grill-simulator-52911987-default-rtdb.europe-west1.firebasedatabase.app/thermohelper',
     TIMEOUT_MS: 6500,
 
+    _v2Endpoint(baseUrl, path) {
+      const trimmed = (baseUrl || this.DEFAULT_BASE_URL).replace(/\/+$/, '');
+      const base = trimmed.endsWith('/v2') ? trimmed : `${trimmed}/v2`;
+      return `${base}/${path}`;
+    },
+
     _endpointFor(roomCode, baseUrl) {
-      const cleanBase = (baseUrl || this.DEFAULT_BASE_URL).replace(/\/+$/, '');
-      if (roomCode === 'GLOBAL') return `${cleanBase}/leaderboard.json`;
-      if (roomCode === ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE) return `${cleanBase}/team_challenge.json`;
+      if (roomCode === 'GLOBAL' || roomCode === ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE) {
+        return this._v2Endpoint(baseUrl, 'leaderboard.json');
+      }
       const safeRoom = ChallengeEngine.normalizeRoomCode(roomCode) || 'OPEN';
-      return `${cleanBase}/challenges/${safeRoom}.json`;
+      return this._v2Endpoint(baseUrl, `challenges/${safeRoom}.json`);
     },
 
     async postChallengeScore(entry, baseUrl = this.DEFAULT_BASE_URL) {
@@ -617,16 +815,20 @@
         total: entry.totalQuestions,
         points: entry.score,
         grade: entry.gradeText || '–',
-        durationSec: entry.durationSeconds,
         timestamp: entry.timestampMillis,
-        roomCode: entry.roomCode
+        roomCode: entry.roomCode,
+        entryId: entry.entryId || '',
+        gameMode: entry.gameMode || ''
       };
+      return this._sendJson('POST', endpoint, payload);
+    },
 
+    async _sendJson(method, endpoint, payload) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), this.TIMEOUT_MS);
       try {
         const res = await fetch(endpoint, {
-          method: 'POST',
+          method,
           headers: { 'Content-Type': 'application/json; charset=UTF-8' },
           body: JSON.stringify(payload),
           signal: ctrl.signal
@@ -641,16 +843,28 @@
       }
     },
 
+    async _getJson(endpoint) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), this.TIMEOUT_MS);
+      try {
+        const res = await fetch(endpoint, { method: 'GET', cache: 'no-store', signal: ctrl.signal });
+        if (res.status === 401 || res.status === 403) return { data: null, status: 'AUTH_REQUIRED' };
+        if (!res.ok) return { data: null, status: 'OFFLINE_LOCAL' };
+        const data = await res.json();
+        return { data, status: 'ONLINE' };
+      } catch (_err) {
+        return { data: null, status: 'OFFLINE_LOCAL' };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
     async fetchGlobalLeaderboard(baseUrl = this.DEFAULT_BASE_URL) {
-      return this._fetchEntries(this._endpointFor('GLOBAL', baseUrl), 'GLOBAL', true);
+      return this._fetchEntries(this._v2Endpoint(baseUrl, 'leaderboard.json'), 'GLOBAL');
     },
 
     async fetchTeamChallengeEntries(baseUrl = this.DEFAULT_BASE_URL) {
-      return this._fetchEntries(
-        this._endpointFor(ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE, baseUrl),
-        ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE,
-        false
-      );
+      return this._fetchEntries(this._v2Endpoint(baseUrl, 'leaderboard.json'), 'GLOBAL');
     },
 
     async fetchChallengeRoom(roomCode, baseUrl = this.DEFAULT_BASE_URL) {
@@ -658,10 +872,94 @@
         return this.fetchTeamChallengeEntries(baseUrl);
       }
       const safeRoom = ChallengeEngine.normalizeRoomCode(roomCode) || 'OPEN';
-      return this._fetchEntries(this._endpointFor(safeRoom, baseUrl), safeRoom, true);
+      return this._fetchEntries(this._v2Endpoint(baseUrl, `challenges/${safeRoom}.json`), safeRoom);
     },
 
-    async _fetchEntries(endpoint, fallbackRoom, deduplicateByName) {
+    _parseRegisteredTeam(obj, fallbackSlug) {
+      if (!obj || typeof obj !== 'object') return null;
+      const name = String(obj.name || '').trim();
+      const keyHash = String(obj.keyHash || '').trim();
+      if (!name || !keyHash) return null;
+      return {
+        slug: String(obj.slug || fallbackSlug).trim() || fallbackSlug,
+        name,
+        keyHash,
+        createdBy: String(obj.createdBy || '').trim(),
+        createdAt: Number(obj.createdAt) || 0
+      };
+    },
+
+    async fetchRegisteredTeams(baseUrl = this.DEFAULT_BASE_URL) {
+      const { data, status } = await this._getJson(this._v2Endpoint(baseUrl, 'teams.json'));
+      if (status !== 'ONLINE' || !data || typeof data !== 'object') {
+        return { teams: [], status };
+      }
+      const list = [];
+      for (const slug of Object.keys(data)) {
+        const parsed = this._parseRegisteredTeam(data[slug], slug);
+        if (parsed) list.push(parsed);
+      }
+      list.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+      return { teams: list, status: 'ONLINE' };
+    },
+
+    async fetchTeamBySlug(slug, baseUrl = this.DEFAULT_BASE_URL) {
+      const cleanSlug = String(slug || '').trim().toLowerCase();
+      if (!cleanSlug) return { team: null, status: 'ONLINE' };
+      const { data, status } = await this._getJson(this._v2Endpoint(baseUrl, `teams/${cleanSlug}.json`));
+      if (status !== 'ONLINE' || !data || typeof data !== 'object') {
+        return { team: null, status };
+      }
+      return { team: this._parseRegisteredTeam(data, cleanSlug), status: 'ONLINE' };
+    },
+
+    async createTeam(teamName, rawTeamKey, creatorName, baseUrl = this.DEFAULT_BASE_URL) {
+      const cleanName = ChallengeEngine.normalizeTeamName(teamName);
+      const slug = ChallengeEngine.teamSlug(cleanName);
+      const cleanKey = ChallengeEngine.normalizeTeamKey(rawTeamKey);
+      if (cleanName.length < 2 || !slug || !ChallengeEngine.isValidTeamKey(cleanKey)) {
+        return { status: 'INVALID_INPUT', team: null };
+      }
+
+      const { team: existing, status: getStatus } = await this.fetchTeamBySlug(slug, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', team: null };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', team: null };
+      if (existing) return { status: 'ALREADY_EXISTS', team: existing };
+
+      const newTeam = {
+        slug,
+        name: cleanName,
+        keyHash: ChallengeEngine.hashTeamKey(slug, cleanKey),
+        createdBy: ChallengeEngine.normalizePlayerName(creatorName),
+        createdAt: Date.now()
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `teams/${slug}.json`), newTeam);
+      if (putStatus === 'ONLINE') return { status: 'SUCCESS', team: newTeam };
+      if (putStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', team: null };
+      return { status: 'OFFLINE', team: null };
+    },
+
+    async verifyAndJoinTeam(teamName, rawTeamKey, baseUrl = this.DEFAULT_BASE_URL) {
+      const cleanName = ChallengeEngine.normalizeTeamName(teamName);
+      const slug = ChallengeEngine.teamSlug(cleanName);
+      const cleanKey = ChallengeEngine.normalizeTeamKey(rawTeamKey);
+      if (cleanName.length < 2 || !slug || !ChallengeEngine.isValidTeamKey(cleanKey)) {
+        return { status: 'INVALID_INPUT', team: null };
+      }
+
+      const { team, status: getStatus } = await this.fetchTeamBySlug(slug, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', team: null };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', team: null };
+      if (!team) return { status: 'NOT_FOUND', team: null };
+
+      const expectedHash = ChallengeEngine.hashTeamKey(slug, cleanKey);
+      if (expectedHash === team.keyHash) {
+        return { status: 'SUCCESS', team };
+      }
+      return { status: 'INVALID_KEY', team: null };
+    },
+
+    async _fetchEntries(endpoint, fallbackRoom) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), this.TIMEOUT_MS);
       try {
@@ -670,7 +968,7 @@
           return {
             entries: [],
             status: 'AUTH_REQUIRED',
-            message: 'Firebase-Pfad /thermohelper noch nicht freigegeben (lokale Speicherung aktiv).'
+            message: 'Firebase-Pfad /thermohelper/v2 noch nicht freigegeben (lokale Speicherung aktiv).'
           };
         }
         if (!res.ok) {
@@ -681,9 +979,9 @@
           };
         }
         const data = await res.json();
-        const list = this.parseFirebaseEntries(data, fallbackRoom);
+        const list = ChallengeEngine.deduplicateRawEntries(this.parseFirebaseEntries(data, fallbackRoom));
         return {
-          entries: ChallengeEngine.rankEntries(list, deduplicateByName),
+          entries: list,
           status: 'ONLINE',
           message: null
         };
@@ -712,10 +1010,13 @@
           totalQuestions: Math.max(1, Number(item.total) || 10),
           score: Number(item.points) || 0,
           gradeText: String(item.grade || '–'),
-          durationSeconds: Number(item.durationSec) || 60,
+          durationSeconds: Number(item.durationSec) || 0,
           timestampMillis: Number(item.timestamp) || 0,
           roomCode: String(item.roomCode || fallbackRoom),
-          teamName: String(item.team || '').trim()
+          teamName: String(item.team || '').trim(),
+          entryId: String(item.entryId || '').trim(),
+          gamesPlayed: Math.max(1, Number(item.gamesPlayed) || 1),
+          gameMode: String(item.gameMode || '').trim()
         });
       }
       return result;
@@ -725,10 +1026,10 @@
   // --- 6. Local Progress Store (localStorage) ---
   const STORAGE_KEYS = {
     PROGRESS: 'thermohelper_progress_v1',
-    PLAYER: 'thermohelper_player_v1',
-    TEAM: 'thermohelper_team_v1',
+    PROFILE: 'thermohelper_profile_v2',
+    TEAMS_CACHE: 'thermohelper_teams_cache_v2',
     ROOMS: 'thermohelper_recent_rooms_v1',
-    ENTRIES: 'thermohelper_local_entries_v1',
+    ENTRIES_V2: 'thermohelper_local_entries_v2',
     INSTALL_DISMISSED: 'thermohelper_ios_tip_dismissed_v1'
   };
 
@@ -779,18 +1080,68 @@
       return fresh;
     },
 
-    loadPlayerName() {
-      return localStorage.getItem(STORAGE_KEYS.PLAYER) || '';
-    },
-    savePlayerName(name) {
-      localStorage.setItem(STORAGE_KEYS.PLAYER, ChallengeEngine.normalizePlayerName(name));
+    loadHighscoreProfile() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.PROFILE);
+        if (!raw) return { firstName: '', lastName: '', teamName: '', teamKey: '' };
+        const parsed = JSON.parse(raw);
+        return {
+          firstName: ChallengeEngine.normalizeNamePart(parsed.firstName || ''),
+          lastName: ChallengeEngine.normalizeNamePart(parsed.lastName || ''),
+          teamName: ChallengeEngine.normalizeTeamName(parsed.teamName || ''),
+          teamKey: ChallengeEngine.normalizeTeamKey(parsed.teamKey || '')
+        };
+      } catch (_) {
+        return { firstName: '', lastName: '', teamName: '', teamKey: '' };
+      }
     },
 
-    loadTeamName(fallback = 'Team Carnot') {
-      return localStorage.getItem(STORAGE_KEYS.TEAM) || fallback;
+    saveHighscoreProfile(profile) {
+      const clean = {
+        firstName: ChallengeEngine.normalizeNamePart(profile.firstName || ''),
+        lastName: ChallengeEngine.normalizeNamePart(profile.lastName || ''),
+        teamName: ChallengeEngine.normalizeTeamName(profile.teamName || ''),
+        teamKey: ChallengeEngine.normalizeTeamKey(profile.teamKey || '')
+      };
+      try { localStorage.setItem(STORAGE_KEYS.PROFILE, JSON.stringify(clean)); } catch (_) {}
+      return clean;
     },
-    saveTeamName(team) {
-      localStorage.setItem(STORAGE_KEYS.TEAM, ChallengeEngine.normalizeTeamName(team));
+
+    clearHighscoreProfile() {
+      try { localStorage.removeItem(STORAGE_KEYS.PROFILE); } catch (_) {}
+      return { firstName: '', lastName: '', teamName: '', teamKey: '' };
+    },
+
+    isProfileRegistered(profile) {
+      return !!profile && ChallengeEngine.isValidFullName(profile.firstName, profile.lastName);
+    },
+
+    profileHasTeam(profile) {
+      return !!profile &&
+        ChallengeEngine.normalizeTeamName(profile.teamName).length > 0 &&
+        ChallengeEngine.isValidTeamKey(profile.teamKey);
+    },
+
+    profileFullName(profile) {
+      return profile ? ChallengeEngine.buildFullName(profile.firstName, profile.lastName) : '';
+    },
+
+    saveVerifiedTeam(team) {
+      if (!team || !team.slug) return;
+      try {
+        const cache = JSON.parse(localStorage.getItem(STORAGE_KEYS.TEAMS_CACHE) || '{}');
+        cache[team.slug.toLowerCase()] = team;
+        localStorage.setItem(STORAGE_KEYS.TEAMS_CACHE, JSON.stringify(cache));
+      } catch (_) {}
+    },
+
+    loadVerifiedTeam(slug) {
+      try {
+        const cache = JSON.parse(localStorage.getItem(STORAGE_KEYS.TEAMS_CACHE) || '{}');
+        return cache[String(slug || '').trim().toLowerCase()] || null;
+      } catch (_) {
+        return null;
+      }
     },
 
     loadRecentRoomCodes() {
@@ -808,10 +1159,17 @@
       try { localStorage.setItem(STORAGE_KEYS.ROOMS, JSON.stringify(list)); } catch (_) {}
     },
 
-    loadLocalEntriesForRoom(roomCode) {
+    loadRawLocalEntriesForRoom(roomCode) {
       try {
-        const all = JSON.parse(localStorage.getItem(STORAGE_KEYS.ENTRIES) || '{}');
-        return Array.isArray(all[roomCode]) ? all[roomCode] : [];
+        const all = JSON.parse(localStorage.getItem(STORAGE_KEYS.ENTRIES_V2) || '[]');
+        if (!Array.isArray(all)) return [];
+        if (roomCode === 'GLOBAL' || roomCode === ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE) {
+          return ChallengeEngine.deduplicateRawEntries(
+            all.filter((e) => e && (e.roomCode === 'GLOBAL' || e.roomCode === ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE))
+          );
+        }
+        const norm = ChallengeEngine.normalizeRoomCode(roomCode);
+        return ChallengeEngine.deduplicateRawEntries(all.filter((e) => e && e.roomCode === norm));
       } catch (_) {
         return [];
       }
@@ -819,11 +1177,14 @@
 
     saveLocalChallengeEntry(entry) {
       try {
-        const all = JSON.parse(localStorage.getItem(STORAGE_KEYS.ENTRIES) || '{}');
-        const list = Array.isArray(all[entry.roomCode]) ? all[entry.roomCode] : [];
-        list.push(entry);
-        all[entry.roomCode] = list.slice(-50);
-        localStorage.setItem(STORAGE_KEYS.ENTRIES, JSON.stringify(all));
+        const all = JSON.parse(localStorage.getItem(STORAGE_KEYS.ENTRIES_V2) || '[]');
+        const list = Array.isArray(all) ? all : [];
+        const eid = String(entry.entryId || '').trim();
+        const exists = eid && list.some((x) => x && x.entryId === eid && x.roomCode === entry.roomCode);
+        if (!exists) {
+          list.push(entry);
+        }
+        localStorage.setItem(STORAGE_KEYS.ENTRIES_V2, JSON.stringify(list.slice(-300)));
       } catch (_) {}
     },
 

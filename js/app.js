@@ -26,10 +26,12 @@
   let DATA = null;
   let SERVER_URL = HighscoreServerClient.DEFAULT_BASE_URL;
 
+  const initialProfile = ProgressStore.loadHighscoreProfile();
+
   const state = {
     progress: ProgressStore.loadProgress(),
-    playerName: ProgressStore.loadPlayerName(),
-    teamName: ProgressStore.loadTeamName('Team Carnot'),
+    profile: initialProfile,
+    registeredTeams: [],
     isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
     swReady: false,
 
@@ -41,14 +43,26 @@
     passAndPlay: null,
     challengeResult: null,
 
+    // Auth / Team form state
+    authUi: {
+      editing: !ProgressStore.isProfileRegistered(initialProfile),
+      firstName: initialProfile.firstName || '',
+      lastName: initialProfile.lastName || '',
+      teamMode: ProgressStore.profileHasTeam(initialProfile) ? 'JOIN' : 'NONE',
+      teamName: initialProfile.teamName || '',
+      teamKey: initialProfile.teamKey || '',
+      busy: false,
+      error: null,
+      loadedTeams: false
+    },
+
     // Challenge tab state
     challengeSubTab: 'TEAM_CHALLENGE',
     roomCodeInput: ChallengeEngine.generateRoomCode(),
     selectedTopic: 'ALL',
     selectedQuestionCount: 9,
-    teamRankingMode: 'TOTAL_SCORE',
     expandedTeamKey: null,
-    localPlayers: [ProgressStore.loadPlayerName() || 'Spieler 1', 'Spieler 2'],
+    localPlayers: [ProgressStore.profileFullName(initialProfile) || 'Spieler 1', 'Spieler 2'],
     teamBoard: { entries: [], status: 'IDLE', message: null },
     globalBoard: { entries: [], status: 'IDLE', message: null },
     roomBoard: { entries: [], status: 'IDLE', message: null },
@@ -57,6 +71,30 @@
     atlasFilter: 'ALL',
     atlasSearch: ''
   };
+
+  function syncAuthUiFromProfile(editingOverride = null, teamModeOverride = null) {
+    const p = state.profile;
+    const isReg = ProgressStore.isProfileRegistered(p);
+    const hasTeam = ProgressStore.profileHasTeam(p);
+    state.authUi.firstName = p.firstName || '';
+    state.authUi.lastName = p.lastName || '';
+    state.authUi.teamName = p.teamName || '';
+    state.authUi.teamKey = p.teamKey || '';
+    state.authUi.teamMode = teamModeOverride || (hasTeam ? 'JOIN' : 'NONE');
+    state.authUi.editing = editingOverride !== null ? editingOverride : !isReg;
+    state.authUi.error = null;
+    state.authUi.busy = false;
+  }
+
+  async function loadRegisteredTeams(force = false) {
+    if (state.authUi.loadedTeams && !force) return;
+    const res = await HighscoreServerClient.fetchRegisteredTeams(SERVER_URL);
+    if (res.status === 'ONLINE') {
+      state.registeredTeams = res.teams;
+      state.authUi.loadedTeams = true;
+      render();
+    }
+  }
 
   // --- Helpers ---
   function isIosSafariNotStandalone() {
@@ -152,10 +190,10 @@
   async function loadTeamChallengeBoard(silent = false) {
     state.teamBoard.status = 'LOADING';
     if (!silent) render();
-    const local = ProgressStore.loadLocalEntriesForRoom(ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE);
+    const local = ProgressStore.loadRawLocalEntriesForRoom('GLOBAL');
     const remote = await HighscoreServerClient.fetchTeamChallengeEntries(SERVER_URL);
     state.teamBoard = {
-      entries: ChallengeEngine.rankEntries([...remote.entries, ...local], false),
+      entries: ChallengeEngine.deduplicateRawEntries([...remote.entries, ...local]),
       status: remote.status,
       message: remote.message
     };
@@ -165,10 +203,11 @@
   async function loadGlobalLeaderboard(silent = false) {
     state.globalBoard.status = 'LOADING';
     if (!silent) render();
-    const local = ProgressStore.loadLocalEntriesForRoom('GLOBAL');
+    const local = ProgressStore.loadRawLocalEntriesForRoom('GLOBAL');
     const remote = await HighscoreServerClient.fetchGlobalLeaderboard(SERVER_URL);
+    const merged = ChallengeEngine.deduplicateRawEntries([...remote.entries, ...local]);
     state.globalBoard = {
-      entries: ChallengeEngine.rankEntries([...remote.entries, ...local], true),
+      entries: ChallengeEngine.aggregatePlayerStandings(merged),
       status: remote.status,
       message: remote.message
     };
@@ -180,10 +219,11 @@
     if (!norm) return;
     state.roomBoard.status = 'LOADING';
     render();
-    const local = ProgressStore.loadLocalEntriesForRoom(norm);
+    const local = ProgressStore.loadRawLocalEntriesForRoom(norm);
     const remote = await HighscoreServerClient.fetchChallengeRoom(norm, SERVER_URL);
+    const merged = ChallengeEngine.deduplicateRawEntries([...remote.entries, ...local]);
     state.roomBoard = {
-      entries: ChallengeEngine.rankEntries([...remote.entries, ...local], true),
+      entries: ChallengeEngine.aggregatePlayerStandings(merged),
       status: remote.status,
       message: remote.message
     };
@@ -259,12 +299,12 @@
   }
 
   function startOpenTeamChallenge() {
-    const cleanPlayer = ChallengeEngine.normalizePlayerName(state.playerName) || 'Ingenieur';
-    const cleanTeam = ChallengeEngine.normalizeTeamName(state.teamName) || 'Team Carnot';
-    state.playerName = cleanPlayer;
-    state.teamName = cleanTeam;
-    ProgressStore.savePlayerName(cleanPlayer);
-    ProgressStore.saveTeamName(cleanTeam);
+    if (!ProgressStore.isProfileRegistered(state.profile) || !ProgressStore.profileHasTeam(state.profile)) {
+      showToast('Bitte zuerst mit Vor- & Nachnamen anmelden und einem Team mit Team-Schlüssel beitreten.');
+      return;
+    }
+    const cleanPlayer = ProgressStore.profileFullName(state.profile);
+    const cleanTeam = ChallengeEngine.normalizeTeamName(state.profile.teamName);
 
     const qs = ChallengeEngine.selectChallengeQuestions(
       DATA.questions,
@@ -289,14 +329,16 @@
   }
 
   function startOnlineRoomChallenge() {
-    const cleanPlayer = ChallengeEngine.normalizePlayerName(state.playerName) || 'Ingenieur';
-    const cleanTeam = ChallengeEngine.normalizeTeamName(state.teamName);
+    if (!ProgressStore.isProfileRegistered(state.profile)) {
+      showToast('Bitte zuerst mit Vor- & Nachnamen anmelden.');
+      return;
+    }
+    const cleanPlayer = ProgressStore.profileFullName(state.profile);
+    const cleanTeam = ProgressStore.profileHasTeam(state.profile)
+      ? ChallengeEngine.normalizeTeamName(state.profile.teamName)
+      : '';
     const cleanCode = ChallengeEngine.normalizeRoomCode(state.roomCodeInput) || ChallengeEngine.generateRoomCode();
-    state.playerName = cleanPlayer;
-    state.teamName = cleanTeam;
     state.roomCodeInput = cleanCode;
-    ProgressStore.savePlayerName(cleanPlayer);
-    ProgressStore.saveTeamName(cleanTeam);
     ProgressStore.saveRecentRoomCode(cleanCode);
 
     const qs = ChallengeEngine.selectChallengeQuestions(DATA.questions, cleanCode, state.selectedTopic, state.selectedQuestionCount);
@@ -379,11 +421,10 @@
     if (qz.isPassAndPlay && state.passAndPlay) {
       const pnp = state.passAndPlay;
       const activeName = pnp.players[pnp.currentPlayerIndex];
-      const durationSec = Math.max(1, Math.round((Date.now() - pnp.currentTurnStartedAtMillis) / 1000));
       const correct = qz.attempts.filter((a) => a.isCorrect).length;
       const total = qz.questions.length;
       const grade = GamificationEngine.calculateUniversityGrade(correct, total);
-      const score = ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo, durationSec);
+      const score = ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo);
 
       pnp.results.push({
         playerName: activeName,
@@ -391,10 +432,13 @@
         totalQuestions: total,
         score,
         gradeText: grade.grade,
-        durationSeconds: durationSec,
+        durationSeconds: 0,
         timestampMillis: Date.now(),
         roomCode: 'LOCAL-DUELL',
-        teamName: ''
+        teamName: '',
+        entryId: ChallengeEngine.generateEntryId(),
+        gamesPlayed: 1,
+        gameMode: 'PASS_AND_PLAY'
       });
       state.quiz = null;
 
@@ -415,7 +459,6 @@
           rawTeamEntries: [],
           syncStatus: 'IDLE',
           syncMessage: null,
-          teamRankingMode: 'TOTAL_SCORE',
           expandedTeamKey: null
         };
       }
@@ -427,7 +470,6 @@
     // Normal or Online Challenge completion
     const total = qz.questions.length;
     const correct = qz.attempts.filter((a) => a.isCorrect).length;
-    const durationSec = Math.max(1, Math.round((Date.now() - qz.startedAtMillis) / 1000));
     const uniGrade = (qz.mode === 'EXAM' || qz.mode === 'CHALLENGE')
       ? GamificationEngine.calculateUniversityGrade(correct, total)
       : null;
@@ -451,29 +493,33 @@
 
     const onlineCtx = qz.onlineChallenge;
     if (onlineCtx) {
-      const chalDurationSec = Math.max(1, Math.round((Date.now() - onlineCtx.startedAtMillis) / 1000));
-      const score = ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo, chalDurationSec);
+      const score = ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo);
       const cleanTeam = ChallengeEngine.normalizeTeamName(onlineCtx.teamName);
-      const roomEntry = {
+      const entryId = ChallengeEngine.generateEntryId();
+      const nowMillis = Date.now();
+      const globalEntry = {
         playerName: onlineCtx.playerName,
         correctCount: correct,
         totalQuestions: total,
         score,
         gradeText: uniGrade ? uniGrade.grade : '–',
-        durationSeconds: chalDurationSec,
-        timestampMillis: Date.now(),
-        roomCode: onlineCtx.roomCode,
-        teamName: cleanTeam
+        durationSeconds: 0,
+        timestampMillis: nowMillis,
+        roomCode: 'GLOBAL',
+        teamName: cleanTeam,
+        entryId,
+        gamesPlayed: 1,
+        gameMode: onlineCtx.isOpenTeamChallenge ? 'TEAM_CHALLENGE' : 'ONLINE_ROOM'
       };
-      const globalEntry = { ...roomEntry, roomCode: 'GLOBAL' };
+      const roomEntry = { ...globalEntry, roomCode: onlineCtx.roomCode };
 
-      ProgressStore.saveLocalChallengeEntry(roomEntry);
       ProgressStore.saveLocalChallengeEntry(globalEntry);
-      if (!onlineCtx.isOpenTeamChallenge && cleanTeam) {
-        ProgressStore.saveLocalChallengeEntry({ ...roomEntry, roomCode: ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE });
+      if (!onlineCtx.isOpenTeamChallenge) {
+        ProgressStore.saveLocalChallengeEntry(roomEntry);
       }
 
-      const initialLocalRaw = ProgressStore.loadLocalEntriesForRoom(onlineCtx.roomCode);
+      const localKey = onlineCtx.isOpenTeamChallenge ? 'GLOBAL' : onlineCtx.roomCode;
+      const initialLocalRaw = ProgressStore.loadRawLocalEntriesForRoom(localKey);
       const tf = ChallengeEngine.TOPIC_FILTERS.find((t) => t.id === onlineCtx.topicFilter) || ChallengeEngine.TOPIC_FILTERS[0];
       state.challengeResult = {
         title: onlineCtx.isOpenTeamChallenge
@@ -483,37 +529,72 @@
         isOpenTeamChallenge: onlineCtx.isOpenTeamChallenge,
         topicFilter: onlineCtx.topicFilter,
         myEntry: roomEntry,
-        rankedEntries: ChallengeEngine.rankEntries(initialLocalRaw, true),
+        rankedEntries: ChallengeEngine.aggregatePlayerStandings(initialLocalRaw),
         rawTeamEntries: initialLocalRaw,
         syncStatus: 'LOADING',
         syncMessage: null,
-        teamRankingMode: 'TOTAL_SCORE',
         expandedTeamKey: null
       };
       window.scrollTo(0, 0);
       render();
 
-      // Sync to shared Firebase RTDB!
-      const [, , postStatus] = await Promise.all([
-        HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL),
-        (!onlineCtx.isOpenTeamChallenge && cleanTeam)
-          ? HighscoreServerClient.postChallengeScore({ ...roomEntry, roomCode: ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE }, SERVER_URL)
-          : Promise.resolve('ONLINE'),
-        HighscoreServerClient.postChallengeScore(roomEntry, SERVER_URL)
-      ]);
+      // Sync to shared Firebase RTDB v2!
+      const globalStatus = await HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL);
+      const postStatus = !onlineCtx.isOpenTeamChallenge
+        ? await HighscoreServerClient.postChallengeScore(roomEntry, SERVER_URL)
+        : globalStatus;
       const remote = onlineCtx.isOpenTeamChallenge
         ? await HighscoreServerClient.fetchTeamChallengeEntries(SERVER_URL)
         : await HighscoreServerClient.fetchChallengeRoom(onlineCtx.roomCode, SERVER_URL);
 
       if (state.challengeResult) {
-        const mergedRaw = [...remote.entries, ...initialLocalRaw];
-        state.challengeResult.rankedEntries = ChallengeEngine.rankEntries(mergedRaw, true);
+        const mergedRaw = ChallengeEngine.deduplicateRawEntries([...remote.entries, ...initialLocalRaw]);
+        state.challengeResult.rankedEntries = ChallengeEngine.aggregatePlayerStandings(mergedRaw);
         state.challengeResult.rawTeamEntries = mergedRaw;
         state.challengeResult.syncStatus = postStatus === 'ONLINE' ? remote.status : postStatus;
         state.challengeResult.syncMessage = remote.message;
         render();
       }
       return;
+    }
+
+    const roundScore = correct > 0
+      ? ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo)
+      : 0;
+    const isReg = ProgressStore.isProfileRegistered(state.profile);
+    let autoSubmitted = false;
+    let syncStatus = 'IDLE';
+    let entryId = '';
+
+    if (correct > 0 && roundScore > 0 && isReg) {
+      const gradeForBoard = uniGrade || GamificationEngine.calculateUniversityGrade(correct, total);
+      const cleanTeam = ProgressStore.profileHasTeam(state.profile)
+        ? ChallengeEngine.normalizeTeamName(state.profile.teamName)
+        : '';
+      entryId = ChallengeEngine.generateEntryId();
+      const globalEntry = {
+        playerName: ProgressStore.profileFullName(state.profile),
+        correctCount: correct,
+        totalQuestions: total,
+        score: roundScore,
+        gradeText: gradeForBoard.grade,
+        durationSeconds: 0,
+        timestampMillis: Date.now(),
+        roomCode: 'GLOBAL',
+        teamName: cleanTeam,
+        entryId,
+        gamesPlayed: 1,
+        gameMode: qz.mode
+      };
+      ProgressStore.saveLocalChallengeEntry(globalEntry);
+      autoSubmitted = true;
+      syncStatus = 'LOADING';
+      HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL).then((st) => {
+        if (state.result && state.result.entryId === entryId) {
+          state.result.syncStatus = st;
+          render();
+        }
+      });
     }
 
     state.result = {
@@ -530,8 +611,10 @@
       leveledUpCount: saved.leveledUpCount,
       newExamReadinessPercent: saved.newReadinessPercent,
       readinessDeltaPercent: saved.newReadinessPercent - saved.oldReadinessPercent,
-      durationSec,
-      submittedHighscore: false
+      roundScore,
+      autoSubmitted,
+      syncStatus,
+      entryId
     };
     window.scrollTo(0, 0);
     render();
@@ -852,7 +935,7 @@
             <span class="badge-pill" style="background:rgba(0,128,164,0.14);color:var(--cyan);">Teams</span>
           </div>
           <div class="action-title">Team-Challenge</div>
-          <div class="action-sub">${state.teamName ? 'Dein Team: ' + escapeHtml(state.teamName) : 'Alle Teilnehmer · Live'}</div>
+          <div class="action-sub">${ProgressStore.profileHasTeam(state.profile) ? 'Team: ' + escapeHtml(state.profile.teamName) : 'Mit Team-Schlüssel beitreten'}</div>
         </button>
 
         <button class="action-card" id="btn-highscores">
@@ -861,7 +944,7 @@
             <span class="badge-pill" style="background:rgba(217,119,6,0.15);color:var(--amber);">Live</span>
           </div>
           <div class="action-title">Highscoreliste</div>
-          <div class="action-sub">Gemeinsam mit Android!</div>
+          <div class="action-sub">${ProgressStore.isProfileRegistered(state.profile) ? 'Konto: ' + escapeHtml(ProgressStore.profileFullName(state.profile)) : 'Vor- & Nachname anmelden'}</div>
         </button>
       </section>
 
@@ -1098,11 +1181,126 @@
     `;
   }
 
+  function renderHighscoreAuthCardHtml(opts = {}) {
+    const requireTeam = !!opts.requireTeam;
+    const submitLabel = opts.submitLabel || null;
+    const subtitleText = opts.subtitleText || null;
+    const isReg = ProgressStore.isProfileRegistered(state.profile);
+    const hasTeam = ProgressStore.profileHasTeam(state.profile);
+    const fullName = ProgressStore.profileFullName(state.profile);
+    const showForm = state.authUi.editing || !isReg || (requireTeam && !hasTeam);
+
+    if (!showForm) {
+      return `
+        <section class="card col" style="gap:10px;border-color:rgba(5,150,105,0.45);background:rgba(5,150,105,0.06);">
+          <div class="row-between">
+            <div class="grow">
+              <div class="text-xs fw-extra" style="color:var(--emerald);">✓ ANGEMELDET FÜR HIGHSCORELISTE</div>
+              <div style="font-size:16px;font-weight:800;">${escapeHtml(fullName)}</div>
+            </div>
+            <button class="btn-icon" id="auth-edit" title="Bearbeiten">✏️</button>
+          </div>
+          ${hasTeam ? `
+            <div class="callout callout-orange" style="padding:9px 11px;gap:2px;">
+              <div class="fw-bold text-sm">🛡️ Team: ${escapeHtml(state.profile.teamName)}</div>
+              <div class="text-xs text-muted">Team-Schlüssel: <b>${escapeHtml(state.profile.teamKey)}</b></div>
+            </div>
+          ` : `
+            <div class="text-xs text-muted">Einzelspieler (ohne Team) – Punkte zählen persönlich für dich.</div>
+          `}
+          <div class="chapter-actions">
+            <button class="btn btn-outline" id="auth-join-team-btn">${hasTeam ? '👥 Team ändern' : '👥 Team beitreten'}</button>
+            <button class="btn btn-outline-danger" id="auth-logout">Abmelden</button>
+          </div>
+        </section>
+      `;
+    }
+
+    const effectiveMode = (requireTeam && state.authUi.teamMode === 'NONE') ? 'JOIN' : state.authUi.teamMode;
+    const btnText = submitLabel || (
+      effectiveMode === 'CREATE'
+        ? 'Team gründen & anmelden'
+        : effectiveMode === 'JOIN'
+          ? 'Anmelden & Team beitreten'
+          : 'Anmelden & speichern'
+    );
+
+    return `
+      <section class="card col" style="gap:10px;">
+        <div class="fw-extra" style="font-size:15px;">👤 Anmeldung (Vor- & Nachname Pflicht)</div>
+        <div class="text-sm text-muted">
+          ${escapeHtml(subtitleText || 'Melde dich mit Vor- und Nachnamen an, damit deine Punkte über alle Spiele hinweg für dich und optional für dein Team gesammelt werden.')}
+        </div>
+
+        <div class="name-grid">
+          <div class="field-group">
+            <label class="field-label" for="auth-first">Vorname *</label>
+            <input id="auth-first" class="text-input" maxlength="24" placeholder="Vorname" value="${escapeHtml(state.authUi.firstName)}">
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="auth-last">Nachname *</label>
+            <input id="auth-last" class="text-input" maxlength="24" placeholder="Nachname" value="${escapeHtml(state.authUi.lastName)}">
+          </div>
+        </div>
+
+        <div class="field-label">Team-Zugehörigkeit (mit Team-Schlüssel)</div>
+        <div class="chips-scroll">
+          ${!requireTeam ? `<button class="chip ${effectiveMode === 'NONE' ? 'active' : ''}" data-auth-mode="NONE">Ohne Team</button>` : ''}
+          <button class="chip ${effectiveMode === 'JOIN' ? 'active' : ''}" data-auth-mode="JOIN">Team beitreten</button>
+          <button class="chip ${effectiveMode === 'CREATE' ? 'active orange' : ''}" data-auth-mode="CREATE">Neues Team gründen</button>
+        </div>
+
+        ${effectiveMode === 'JOIN' ? `
+          ${state.registeredTeams.length > 0 ? `
+            <div class="text-xs text-muted">Vorhandene Teams (Tippen zum Auswählen):</div>
+            <div class="chips-scroll">
+              ${state.registeredTeams.map((rt) => `
+                <button class="chip ${ChallengeEngine.teamSlug(state.authUi.teamName) === rt.slug ? 'active orange' : ''}" data-auth-pick-team="${escapeHtml(rt.name)}">${escapeHtml(rt.name)}</button>
+              `).join('')}
+            </div>
+          ` : ''}
+          <div class="field-group">
+            <label class="field-label" for="auth-team-name">Teamname *</label>
+            <input id="auth-team-name" class="text-input" maxlength="28" placeholder="z. B. Team Carnot" value="${escapeHtml(state.authUi.teamName)}">
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="auth-team-key">Team-Schlüssel * (z. B. WIB-4821)</label>
+            <input id="auth-team-key" class="text-input" maxlength="16" placeholder="Team-Schlüssel eingeben" value="${escapeHtml(state.authUi.teamKey)}" style="text-transform:uppercase;font-weight:700;">
+          </div>
+        ` : effectiveMode === 'CREATE' ? `
+          <div class="field-group">
+            <label class="field-label" for="auth-team-name">Neuer Teamname *</label>
+            <input id="auth-team-name" class="text-input" maxlength="28" placeholder="z. B. Team Carnot" value="${escapeHtml(state.authUi.teamName)}">
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="auth-team-key">Team-Schlüssel festlegen * (min. 4 Zeichen)</label>
+            <div class="row">
+              <input id="auth-team-key" class="text-input grow" maxlength="16" placeholder="z. B. WIB-4821" value="${escapeHtml(state.authUi.teamKey)}" style="text-transform:uppercase;font-weight:700;">
+              <button class="btn-icon" id="auth-roll-key" title="Schlüssel würfeln" style="font-size:18px;">🎲</button>
+            </div>
+          </div>
+          <div class="text-xs text-muted">Gib diesen Schlüssel an deine Teammitglieder weiter – nur damit kann man deinem Team beitreten.</div>
+        ` : ''}
+
+        ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
+
+        <div class="row">
+          ${(isReg && (!requireTeam || hasTeam)) ? `<button class="btn btn-outline" id="auth-cancel">Abbrechen</button>` : ''}
+          <button class="btn btn-orange grow" id="auth-submit" data-require-team="${requireTeam ? '1' : '0'}" ${state.authUi.busy ? 'disabled' : ''}>
+            ${state.authUi.busy ? '⟳ Prüfe…' : escapeHtml(btnText)}
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
   // --- RESULT SCREEN ---
   function renderResultScreen() {
     const r = state.result;
     const acc = r.totalQuestions > 0 ? Math.round((r.correctAnswers / r.totalQuestions) * 100) : 0;
     const grade = r.universityGrade || GamificationEngine.calculateUniversityGrade(r.correctAnswers, r.totalQuestions);
+    const fullName = ProgressStore.profileFullName(state.profile);
+    const hasTeam = ProgressStore.profileHasTeam(state.profile);
 
     return `
       <header class="top-bar">
@@ -1116,7 +1314,7 @@
           <div class="hero-pills">
             <div class="hero-stat"><div class="hero-stat-val">+${r.xpEarned}</div><div class="hero-stat-lbl">Thermo-XP</div></div>
             <div class="hero-stat"><div class="hero-stat-val">🔥 ${r.maxComboInSession}×</div><div class="hero-stat-lbl">Max-Kombo</div></div>
-            <div class="hero-stat"><div class="hero-stat-val">${r.newExamReadinessPercent}%</div><div class="hero-stat-lbl">Klausur-Fit ${r.readinessDeltaPercent > 0 ? `(+${r.readinessDeltaPercent})` : ''}</div></div>
+            <div class="hero-stat"><div class="hero-stat-val">+${r.roundScore || 0}</div><div class="hero-stat-lbl">Highscore-Pkt</div></div>
           </div>
         </section>
 
@@ -1136,25 +1334,31 @@
           </div>
         ` : ''}
 
-        <section class="card col" style="gap:10px;">
-          <div class="fw-extra">🏆 Ergebnis in die Highscoreliste eintragen</div>
-          ${r.submittedHighscore ? `
-            <div class="callout callout-emerald">
-              <div class="fw-bold" style="color:var(--emerald);">✓ Score wurde an den gemeinsamen Server gesendet!</div>
-            </div>
-            <button class="btn btn-outline-cyan btn-full" id="res-open-lb">🏆 Highscoreliste ansehen</button>
+        ${r.correctAnswers > 0 && r.roundScore > 0 ? (
+          r.autoSubmitted ? `
+            <section class="card col" style="gap:10px;border-color:rgba(5,150,105,0.45);background:rgba(5,150,105,0.06);">
+              <div class="fw-extra" style="color:var(--emerald);">✓ +${r.roundScore} Punkte auf dein Highscore-Konto gebucht!</div>
+              <div class="text-sm text-muted">
+                ${hasTeam
+                  ? `Spieler: <b>${escapeHtml(fullName)}</b> · Zählt gleichzeitig für dich und die Gesamtsumme von <b>${escapeHtml(state.profile.teamName)}</b>!`
+                  : `Spieler: <b>${escapeHtml(fullName)}</b> · Alle deine Spiele werden automatisch aufsummiert.`}
+              </div>
+              ${r.syncStatus === 'OFFLINE_LOCAL' ? '<div class="text-xs" style="color:var(--amber);">Offline-Hinweis: Lokal gespeichert – auf diesem Gerät sofort sichtbar.</div>' : ''}
+              <button class="btn btn-outline-cyan btn-full" id="res-open-lb">🏆 Highscoreliste öffnen</button>
+            </section>
           ` : `
-            <div class="field-group">
-              <label class="field-label" for="res-name">Dein Name</label>
-              <input id="res-name" class="text-input" maxlength="20" placeholder="z. B. Max, CarnotPro" value="${escapeHtml(state.playerName)}">
+            <div class="col" style="gap:8px;">
+              <div class="callout callout-orange">
+                <div class="callout-label">🏆 +${r.roundScore} Punkte sichern (Anmeldung nötig)</div>
+                <div class="text-sm">Melde dich einmalig mit Vor- und Nachnamen an, damit diese Punkte dir und optional deinem Team gutgeschrieben werden.</div>
+              </div>
+              ${renderHighscoreAuthCardHtml({
+                requireTeam: false,
+                submitLabel: `Anmelden & +${r.roundScore} Pkt gutschreiben`
+              })}
             </div>
-            <div class="field-group">
-              <label class="field-label" for="res-team">Team (optional)</label>
-              <input id="res-team" class="text-input" maxlength="22" placeholder="z. B. Team Carnot" value="${escapeHtml(state.teamName)}">
-            </div>
-            <button class="btn btn-orange btn-full" id="res-submit-score">🚀 In Highscoreliste eintragen</button>
-          `}
-        </section>
+          `
+        ) : ''}
 
         <div class="chapter-actions">
           <button class="btn btn-outline" id="res-retry">↻ Nochmal</button>
@@ -1188,9 +1392,11 @@
   // --- CHALLENGE RESULT SCREEN ---
   function renderChallengeResultScreen() {
     const cr = state.challengeResult;
-    const standings = cr.isOpenTeamChallenge
-      ? ChallengeEngine.aggregateTeamStandings(cr.rawTeamEntries, cr.teamRankingMode)
+    const standings = (cr.isOpenTeamChallenge || cr.rawTeamEntries.length > 0)
+      ? ChallengeEngine.aggregateTeamStandings(cr.rawTeamEntries)
       : [];
+    const myFullName = ProgressStore.profileFullName(state.profile);
+    const myTeam = ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : '';
 
     return `
       <header class="top-bar">
@@ -1206,35 +1412,35 @@
             <div class="hero-eyebrow">${cr.roomCode ? `CODE: ${escapeHtml(cr.roomCode)}` : 'LERNTEAM-DUELL'}</div>
             <div class="hero-title">${escapeHtml(cr.myEntry.playerName)}${cr.myEntry.teamName ? ` · ${escapeHtml(cr.myEntry.teamName)}` : ''}</div>
             <div class="hero-pills">
-              <div class="hero-stat"><div class="hero-stat-val">${cr.myEntry.score}</div><div class="hero-stat-lbl">Punkte</div></div>
-              <div class="hero-stat"><div class="hero-stat-val">${cr.myEntry.correctCount}/${cr.myEntry.totalQuestions}</div><div class="hero-stat-lbl">Richtig (${cr.myEntry.gradeText})</div></div>
-              <div class="hero-stat"><div class="hero-stat-val">${formatDuration(cr.myEntry.durationSeconds)}</div><div class="hero-stat-lbl">Zeit</div></div>
+              <div class="hero-stat"><div class="hero-stat-val">+${cr.myEntry.score}</div><div class="hero-stat-lbl">Runden-Punkte</div></div>
+              <div class="hero-stat"><div class="hero-stat-val">${cr.myEntry.correctCount}/${cr.myEntry.totalQuestions}</div><div class="hero-stat-lbl">Richtig</div></div>
+              <div class="hero-stat"><div class="hero-stat-val">${escapeHtml(cr.myEntry.gradeText)}</div><div class="hero-stat-lbl">Note</div></div>
             </div>
           </section>
         ` : ''}
 
         ${cr.syncMessage ? `<div class="callout callout-orange text-sm">${escapeHtml(cr.syncMessage)}</div>` : ''}
 
-        ${cr.isOpenTeamChallenge ? renderTeamStandingsCardHtml(
-          'Live Team-Rangliste (Alle Teilnehmer)',
+        ${(cr.isOpenTeamChallenge || standings.length > 0) ? renderTeamStandingsCardHtml(
+          'Live Team-Rangliste (Gesamtsumme)',
           standings,
-          cr.teamRankingMode,
           cr.syncStatus,
           cr.syncMessage,
-          cr.myEntry ? cr.myEntry.teamName : state.teamName,
-          cr.myEntry ? cr.myEntry.playerName : state.playerName,
+          cr.myEntry ? cr.myEntry.teamName : myTeam,
+          cr.myEntry ? cr.myEntry.playerName : myFullName,
           cr.expandedTeamKey,
           'cr-team'
         ) : ''}
 
         ${renderLeaderboardCardHtml(
-          cr.isOpenTeamChallenge ? 'Einzelwertung Team-Challenge' : (cr.roomCode ? `Rangliste Raum ${cr.roomCode}` : 'Duell-Podium'),
+          cr.isOpenTeamChallenge ? 'Einzel-Highscores (Alle Spiele gesamt)' : (cr.roomCode ? `Rangliste Raum ${cr.roomCode}` : 'Duell-Podium'),
           cr.rankedEntries,
           cr.syncStatus,
           cr.syncMessage,
-          cr.myEntry ? cr.myEntry.playerName : state.playerName,
+          cr.myEntry ? cr.myEntry.playerName : myFullName,
           'cr-lb',
-          25
+          25,
+          !!cr.roomCode
         )}
 
         <div class="chapter-actions">
@@ -1246,7 +1452,7 @@
   }
 
   // --- REUSABLE LEADERBOARD & TEAM STANDINGS CARDS ---
-  function renderLeaderboardCardHtml(title, entries, status, statusMsg, highlightName, prefix, maxRows = 25) {
+  function renderLeaderboardCardHtml(title, entries, status, statusMsg, highlightName, prefix, maxRows = 25, showGamesCount = true) {
     const hl = String(highlightName || '').trim().toLowerCase();
     const medals = ['🥇', '🥈', '🥉'];
     const shown = (entries || []).slice(0, maxRows);
@@ -1268,12 +1474,15 @@
           <div class="col" style="gap:7px;">
             ${shown.map((e, idx) => {
               const isMe = hl && e.playerName.trim().toLowerCase() === hl;
+              const gamesPrefix = showGamesCount
+                ? ((e.gamesPlayed || 1) === 1 ? '1 Spiel · ' : `${e.gamesPlayed} Spiele · `)
+                : '';
               return `
                 <div class="lb-row ${isMe ? 'highlight' : ''}">
                   <div class="lb-rank">${medals[idx] || (idx + 1)}</div>
                   <div class="lb-main">
                     <div class="lb-name">${escapeHtml(e.playerName)}${e.teamName ? ` <span style="color:var(--orange);font-size:12px;">· ${escapeHtml(e.teamName)}</span>` : ''}</div>
-                    <div class="lb-meta">${e.correctCount}/${e.totalQuestions} richtig (${ChallengeEngine.entryAccuracyPercent(e)}%) · ${formatDuration(e.durationSeconds)}</div>
+                    <div class="lb-meta">${gamesPrefix}${e.correctCount}/${e.totalQuestions} richtig (${ChallengeEngine.entryAccuracyPercent(e)}%)</div>
                   </div>
                   <div class="lb-score">
                     <div class="lb-pts">${e.score} Pkt.</div>
@@ -1288,8 +1497,8 @@
     `;
   }
 
-  function renderTeamStandingsCardHtml(title, standings, rankingMode, status, statusMsg, highlightTeam, highlightPlayer, expandedKey, prefix) {
-    const hlTeam = String(highlightTeam || '').trim().toLowerCase();
+  function renderTeamStandingsCardHtml(title, standings, status, statusMsg, highlightTeam, highlightPlayer, expandedKey, prefix) {
+    const hlSlug = highlightTeam ? ChallengeEngine.teamSlug(highlightTeam) : '';
     const medals = ['🥇', '🥈', '🥉'];
     return `
       <section class="card col" style="gap:10px;">
@@ -1300,32 +1509,29 @@
             <button class="btn-icon" data-refresh-board="${prefix}" aria-label="Aktualisieren">↻</button>
           </div>
         </div>
-        <div class="seg-row">
-          <button class="chip ${rankingMode === 'TOTAL_SCORE' ? 'active' : ''}" data-team-rank-mode="${prefix}:TOTAL_SCORE">∑ Gesamtpunkte</button>
-          <button class="chip ${rankingMode === 'AVERAGE_SCORE' ? 'active' : ''}" data-team-rank-mode="${prefix}:AVERAGE_SCORE">Ø pro Mitglied</button>
-        </div>
         ${statusMsg ? `<div class="text-xs text-muted">${escapeHtml(statusMsg)}</div>` : ''}
         ${standings.length === 0 ? `
           <div class="callout callout-neutral text-sm text-muted" style="text-align:center;">
-            ${status === 'LOADING' ? 'Lade Team-Rangliste…' : 'Noch keine Team-Ergebnisse. Wähle dein Team und punkte als Erster!'}
+            ${status === 'LOADING' ? 'Lade Team-Rangliste…' : 'Noch keine Team-Ergebnisse. Melde dich an, tritt einem Team mit Team-Schlüssel bei und punkte als Erster!'}
           </div>
         ` : `
           <div class="col" style="gap:8px;">
             ${standings.map((st, idx) => {
-              const key = st.teamName.toLowerCase();
-              const isMyTeam = hlTeam && key === hlTeam;
+              const key = ChallengeEngine.teamSlug(st.teamName) || st.teamName.toLowerCase();
+              const isMyTeam = hlSlug && key === hlSlug;
               const isOpen = expandedKey === key;
+              const gamesText = (st.totalGamesPlayed || 0) === 1 ? '1 Spiel' : `${st.totalGamesPlayed || 0} Spiele`;
               return `
                 <div class="col" style="gap:4px;">
                   <div class="lb-row ${isMyTeam ? 'highlight' : ''}" style="cursor:pointer;" data-toggle-team-expand="${prefix}:${escapeHtml(key)}">
                     <div class="lb-rank">${medals[idx] || (idx + 1)}</div>
                     <div class="lb-main">
                       <div class="lb-name">${escapeHtml(st.teamName)}</div>
-                      <div class="lb-meta">${st.memberCount} ${st.memberCount === 1 ? 'Mitglied' : 'Mitglieder'} · Ø ${st.averageAccuracyPercent}% · Top: ${escapeHtml(st.bestMemberName)}</div>
+                      <div class="lb-meta">${st.memberCount} ${st.memberCount === 1 ? 'Mitglied' : 'Mitglieder'} · ${gamesText} · ${st.averageAccuracyPercent}% richtig · Top: ${escapeHtml(st.bestMemberName)}</div>
                     </div>
                     <div class="lb-score">
-                      <div class="lb-pts">${rankingMode === 'TOTAL_SCORE' ? st.totalScore : st.averageScore} Pkt.</div>
-                      <div class="lb-grade">${rankingMode === 'TOTAL_SCORE' ? `Ø ${st.averageScore}` : `∑ ${st.totalScore}`} ${isOpen ? '▲' : '▼'}</div>
+                      <div class="lb-pts">${st.totalScore} Pkt.</div>
+                      <div class="lb-grade">Gesamt ${isOpen ? '▲' : '▼'}</div>
                     </div>
                   </div>
                   ${isOpen ? `
@@ -1333,7 +1539,7 @@
                       ${st.members.map((m, mi) => `
                         <div class="row-between text-xs" style="padding:5px 10px;background:var(--surface-alt);border-radius:10px;">
                           <span class="fw-bold">${mi + 1}. ${escapeHtml(m.playerName)}</span>
-                          <span>${m.correctCount}/${m.totalQuestions} · <b>${m.score} Pkt.</b></span>
+                          <span>${(m.gamesPlayed || 1) === 1 ? '1 Spiel' : `${m.gamesPlayed} Spiele`} · ${m.correctCount}/${m.totalQuestions} · <b>${m.score} Pkt.</b></span>
                         </div>
                       `).join('')}
                     </div>
@@ -1375,36 +1581,33 @@
       { id: 'PASS_AND_PLAY', label: '1-Handy-Duell' }
     ];
 
-    const cleanTeam = ChallengeEngine.normalizeTeamName(state.teamName) || 'Team Carnot';
+    const isReg = ProgressStore.isProfileRegistered(state.profile);
+    const hasTeam = ProgressStore.profileHasTeam(state.profile);
+    const fullName = ProgressStore.profileFullName(state.profile);
+    const cleanTeam = hasTeam ? ChallengeEngine.normalizeTeamName(state.profile.teamName) : '';
     const cleanCode = ChallengeEngine.normalizeRoomCode(state.roomCodeInput);
     const recentRooms = ProgressStore.loadRecentRoomCodes();
-    const teamStandings = ChallengeEngine.aggregateTeamStandings(state.teamBoard.entries, state.teamRankingMode);
+    const teamStandings = ChallengeEngine.aggregateTeamStandings(state.teamBoard.entries);
 
     let bodyHtml = '';
 
     if (state.challengeSubTab === 'TEAM_CHALLENGE') {
+      const readyForTeam = isReg && hasTeam;
       bodyHtml = `
+        ${renderHighscoreAuthCardHtml({
+          requireTeam: true,
+          subtitleText: 'Melde dich mit Vor- und Nachnamen an und tritt einem Team mit Team-Schlüssel bei (oder gründe dein eigenes Team).'
+        })}
+
         <section class="card col" style="gap:11px;">
           <div class="fw-extra" style="font-size:15.5px;">👥 Offene Team-Challenge für alle Teilnehmer</div>
-          <div class="text-sm text-muted">Wähle dein Lernteam (oder erstelle ein eigenes). iPhone & Android erhalten exakt dieselben Aufgaben – deine Bestleistung zählt direkt für Team & globale Highscoreliste!</div>
-
-          <div class="field-group">
-            <label class="field-label" for="ch-player">Dein Name (z. B. Max, CarnotPro)</label>
-            <input id="ch-player" class="text-input" maxlength="20" value="${escapeHtml(state.playerName)}" placeholder="Dein Name">
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="ch-team">Dein Team (z. B. Team Carnot, Lernteam 3)</label>
-            <input id="ch-team" class="text-input" maxlength="22" value="${escapeHtml(state.teamName)}" placeholder="Dein Team">
-          </div>
-          <div class="chips-scroll">
-            ${DATA.meta.suggestedTeams.map((preset) => `
-              <button class="chip ${state.teamName.trim().toLowerCase() === preset.toLowerCase() ? 'active orange' : ''}" data-preset-team="${escapeHtml(preset)}">${escapeHtml(preset)}</button>
-            `).join('')}
-          </div>
+          <div class="text-sm text-muted">Jeder Spieler sammelt Punkte für sich selbst UND gleichzeitig für die Gesamtsumme seines Teams. Alle Spiele zählen zusammen – ohne Zeitdruck!</div>
 
           ${renderTopicAndCountSelectorHtml()}
 
-          <button class="btn btn-orange btn-full" id="btn-start-team-ch" style="padding:13px;">▶ Für ${escapeHtml(cleanTeam)} punkten!</button>
+          <button class="btn btn-orange btn-full" id="btn-start-team-ch" style="padding:13px;" ${readyForTeam ? '' : 'disabled'}>
+            ${readyForTeam ? `▶ Für ${escapeHtml(cleanTeam)} punkten!` : 'Zuerst oben anmelden & Team wählen'}
+          </button>
           <div class="chapter-actions">
             <button class="btn btn-outline" id="btn-share-team">📤 Team einladen</button>
             <button class="btn btn-outline" id="btn-goto-global">🏆 Highscores</button>
@@ -1412,23 +1615,24 @@
         </section>
 
         ${renderTeamStandingsCardHtml(
-          'Live Team-Rangliste (Alle Teilnehmer)',
+          'Live Team-Rangliste (Gesamtsumme)',
           teamStandings,
-          state.teamRankingMode,
           state.teamBoard.status,
           state.teamBoard.message,
-          state.teamName,
-          state.playerName,
+          cleanTeam,
+          fullName,
           state.expandedTeamKey,
           'team'
         )}
       `;
     } else if (state.challengeSubTab === 'GLOBAL_BOARD') {
       bodyHtml = `
+        ${renderHighscoreAuthCardHtml({ requireTeam: false })}
+
         <div class="callout callout-cyan" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;">
           <div class="grow">
-            <div class="fw-extra" style="color:var(--accent);">Dein Platz in der Highscoreliste?</div>
-            <div class="text-xs text-muted">Jede Team-Challenge, Raum-Challenge & WIB-Klausur (Android + iPhone) zählt live!</div>
+            <div class="fw-extra" style="color:var(--accent);">Jedes Spiel zählt!</div>
+            <div class="text-xs text-muted">Alle Punkte aus Kapitel-Quiz, Klausur, Blitz- & Team-Challenge werden automatisch aufsummiert – ohne Zeitfaktor!</div>
           </div>
           <button class="btn btn-primary" id="btn-global-play">Spielen</button>
         </div>
@@ -1438,22 +1642,19 @@
           state.globalBoard.entries,
           state.globalBoard.status,
           state.globalBoard.message,
-          state.playerName,
+          fullName,
           'global',
-          25
+          25,
+          true
         )}
       `;
     } else if (state.challengeSubTab === 'ONLINE_ROOM') {
       bodyHtml = `
-        <section class="card col" style="gap:10px;">
-          <div class="fw-extra">👤 Spieler & Team</div>
-          <input id="ch-player" class="text-input" maxlength="20" value="${escapeHtml(state.playerName)}" placeholder="Spielername (z. B. Max)">
-          <input id="ch-team" class="text-input" maxlength="22" value="${escapeHtml(state.teamName)}" placeholder="Team (optional)">
-        </section>
+        ${renderHighscoreAuthCardHtml({ requireTeam: false })}
 
         <section class="card col" style="gap:11px;">
           <div class="fw-extra">🎲 Privaten Challenge-Raum erstellen oder beitreten</div>
-          <div class="text-sm text-muted">Alle Spieler (Android & iPhone!) mit demselben Code erhalten exakt dieselben Thermodynamik-Aufgaben!</div>
+          <div class="text-sm text-muted">Alle Spieler (Android & iPhone!) mit demselben Code erhalten exakt dieselben Thermodynamik-Aufgaben – ohne Zeitdruck!</div>
 
           <div class="row">
             <input id="ch-room-code" class="text-input grow" maxlength="14" value="${escapeHtml(state.roomCodeInput)}" placeholder="z. B. THERM-482" style="text-transform:uppercase;font-weight:800;letter-spacing:0.05em;">
@@ -1469,7 +1670,9 @@
 
           ${renderTopicAndCountSelectorHtml()}
 
-          <button class="btn btn-primary btn-full" id="btn-start-room-ch" style="padding:13px;">▶ Raum-Challenge starten (${escapeHtml(cleanCode || 'NEU')})</button>
+          <button class="btn btn-primary btn-full" id="btn-start-room-ch" style="padding:13px;" ${isReg ? '' : 'disabled'}>
+            ${isReg ? `▶ Raum-Challenge starten (${escapeHtml(cleanCode || 'NEU')})` : 'Zuerst oben mit Vor- & Nachnamen anmelden'}
+          </button>
           <div class="chapter-actions">
             <button class="btn btn-outline" id="btn-share-room">📤 Code teilen</button>
             <button class="btn btn-outline" id="btn-load-room">↻ Rangliste laden</button>
@@ -1477,7 +1680,7 @@
         </section>
 
         ${(state.roomBoard.status !== 'IDLE' || state.roomBoard.entries.length > 0)
-          ? renderLeaderboardCardHtml(`Rangliste Raum ${cleanCode}`, state.roomBoard.entries, state.roomBoard.status, state.roomBoard.message, state.playerName, 'room', 25)
+          ? renderLeaderboardCardHtml(`Rangliste Raum ${cleanCode}`, state.roomBoard.entries, state.roomBoard.status, state.roomBoard.message, fullName, 'room', 25, true)
           : ''
         }
       `;
@@ -1490,7 +1693,7 @@
           <div class="col" style="gap:8px;">
             ${state.localPlayers.map((pl, idx) => `
               <div class="row">
-                <input class="text-input grow" data-pnp-player="${idx}" maxlength="20" value="${escapeHtml(pl)}" placeholder="Spieler ${idx + 1}">
+                <input class="text-input grow" data-pnp-player="${idx}" maxlength="36" value="${escapeHtml(pl)}" placeholder="Spieler ${idx + 1}">
                 ${state.localPlayers.length > 2 ? `<button class="btn-icon" data-pnp-remove="${idx}" style="color:var(--coral);">✕</button>` : ''}
               </div>
             `).join('')}
@@ -1512,7 +1715,7 @@
         <div class="hero-row">
           <div class="hero-title">🏆 Team-Challenge & Highscores</div>
         </div>
-        <div class="hero-sub">Tritt für dein Lernteam in der offenen WIB21-360 Team-Challenge an – live synchronisiert mit allen iPhone- & Android-Studierenden!</div>
+        <div class="hero-sub">Alle Punkte aus jedem Spiel werden über alle Runden hinweg für dich persönlich UND für dein Team (per Team-Schlüssel geschützt) aufsummiert – ohne Zeitdruck!</div>
       </section>
 
       <div class="chips-scroll">
@@ -1657,6 +1860,8 @@
 
     return `
       <div style="font-size:21px;font-weight:900;">Lernerfolg & Ingenieur-Profil</div>
+
+      ${renderHighscoreAuthCardHtml({ requireTeam: false })}
 
       <section class="card col" style="gap:10px;">
         <div class="row-between">
@@ -1826,8 +2031,11 @@
         window.scrollTo(0, 0);
         render();
         if (nextTab === 'challenge') {
+          loadRegisteredTeams();
           if (state.challengeSubTab === 'TEAM_CHALLENGE' && state.teamBoard.status === 'IDLE') loadTeamChallengeBoard(true);
           if (state.challengeSubTab === 'GLOBAL_BOARD' && state.globalBoard.status === 'IDLE') loadGlobalLeaderboard(true);
+        } else if (nextTab === 'profile') {
+          loadRegisteredTeams();
         }
       };
     });
@@ -2012,44 +2220,213 @@
         else render();
       };
     }
-    const resSubmit = root.querySelector('#res-submit-score');
-    if (resSubmit) {
-      resSubmit.onclick = async () => {
-        const nameInput = root.querySelector('#res-name');
-        const teamInput = root.querySelector('#res-team');
-        const cleanName = ChallengeEngine.normalizePlayerName(nameInput ? nameInput.value : state.playerName) || 'Ingenieur';
-        const cleanTeam = ChallengeEngine.normalizeTeamName(teamInput ? teamInput.value : state.teamName);
-        state.playerName = cleanName;
-        state.teamName = cleanTeam;
-        ProgressStore.savePlayerName(cleanName);
-        ProgressStore.saveTeamName(cleanTeam);
-
-        const r = state.result;
-        const grade = r.universityGrade || GamificationEngine.calculateUniversityGrade(r.correctAnswers, r.totalQuestions);
-        const score = ChallengeEngine.calculateChallengeScore(r.correctAnswers, r.totalQuestions, r.maxComboInSession, r.durationSec);
-        const globalEntry = {
-          playerName: cleanName,
-          correctCount: r.correctAnswers,
-          totalQuestions: r.totalQuestions,
-          score,
-          gradeText: grade.grade,
-          durationSeconds: r.durationSec,
-          timestampMillis: Date.now(),
-          roomCode: 'GLOBAL',
-          teamName: cleanTeam
-        };
-        ProgressStore.saveLocalChallengeEntry(globalEntry);
-        const teamEntry = cleanTeam ? { ...globalEntry, roomCode: ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE } : null;
-        if (teamEntry) ProgressStore.saveLocalChallengeEntry(teamEntry);
-
-        r.submittedHighscore = true;
-        render();
-
-        const status = await HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL);
-        if (teamEntry) await HighscoreServerClient.postChallengeScore(teamEntry, SERVER_URL);
-        showToast(status === 'ONLINE' ? 'Score online eingetragen! 🏆' : 'Lokal gespeichert (Offline-Modus)');
+    // Auth / Team Card events (shared across Challenge, Result & Profile)
+    const authFirst = root.querySelector('#auth-first');
+    if (authFirst) {
+      authFirst.oninput = () => {
+        state.authUi.firstName = authFirst.value.slice(0, 24);
+        state.authUi.error = null;
       };
     }
+    const authLast = root.querySelector('#auth-last');
+    if (authLast) {
+      authLast.oninput = () => {
+        state.authUi.lastName = authLast.value.slice(0, 24);
+        state.authUi.error = null;
+      };
+    }
+    root.querySelectorAll('[data-auth-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        const mode = btn.getAttribute('data-auth-mode');
+        state.authUi.teamMode = mode;
+        if (mode === 'CREATE' && !state.authUi.teamKey) {
+          state.authUi.teamKey = ChallengeEngine.generateTeamKey();
+        }
+        state.authUi.error = null;
+        render();
+      };
+    });
+    root.querySelectorAll('[data-auth-pick-team]').forEach((btn) => {
+      btn.onclick = () => {
+        state.authUi.teamName = btn.getAttribute('data-auth-pick-team');
+        state.authUi.error = null;
+        render();
+      };
+    });
+    const authTeamName = root.querySelector('#auth-team-name');
+    if (authTeamName) {
+      authTeamName.oninput = () => {
+        state.authUi.teamName = authTeamName.value.slice(0, 28);
+        state.authUi.error = null;
+      };
+    }
+    const authTeamKey = root.querySelector('#auth-team-key');
+    if (authTeamKey) {
+      authTeamKey.oninput = () => {
+        state.authUi.teamKey = ChallengeEngine.normalizeTeamKey(authTeamKey.value);
+        authTeamKey.value = state.authUi.teamKey;
+        state.authUi.error = null;
+      };
+    }
+    const authRollKey = root.querySelector('#auth-roll-key');
+    if (authRollKey) {
+      authRollKey.onclick = () => {
+        state.authUi.teamKey = ChallengeEngine.generateTeamKey();
+        state.authUi.error = null;
+        render();
+      };
+    }
+    const authEdit = root.querySelector('#auth-edit');
+    if (authEdit) {
+      authEdit.onclick = () => {
+        syncAuthUiFromProfile(true);
+        loadRegisteredTeams();
+        render();
+      };
+    }
+    const authJoinTeamBtn = root.querySelector('#auth-join-team-btn');
+    if (authJoinTeamBtn) {
+      authJoinTeamBtn.onclick = () => {
+        syncAuthUiFromProfile(true, 'JOIN');
+        loadRegisteredTeams();
+        render();
+      };
+    }
+    const authLogout = root.querySelector('#auth-logout');
+    if (authLogout) {
+      authLogout.onclick = () => {
+        state.profile = ProgressStore.clearHighscoreProfile();
+        syncAuthUiFromProfile(true, 'NONE');
+        showToast('Abgemeldet.');
+        render();
+      };
+    }
+    const authCancel = root.querySelector('#auth-cancel');
+    if (authCancel) {
+      authCancel.onclick = () => {
+        syncAuthUiFromProfile(false);
+        render();
+      };
+    }
+    const authSubmit = root.querySelector('#auth-submit');
+    if (authSubmit) {
+      authSubmit.onclick = async () => {
+        const requireTeam = authSubmit.getAttribute('data-require-team') === '1';
+        const effectiveMode = (requireTeam && state.authUi.teamMode === 'NONE') ? 'JOIN' : state.authUi.teamMode;
+        const cleanFirst = ChallengeEngine.normalizeNamePart(state.authUi.firstName);
+        const cleanLast = ChallengeEngine.normalizeNamePart(state.authUi.lastName);
+        if (!ChallengeEngine.isValidFullName(cleanFirst, cleanLast)) {
+          state.authUi.error = 'Bitte gib deinen vollständigen Vornamen und Nachnamen ein (je mindestens 2 Buchstaben).';
+          render();
+          return;
+        }
+
+        let nextProfile = null;
+        if (effectiveMode === 'NONE') {
+          nextProfile = { firstName: cleanFirst, lastName: cleanLast, teamName: '', teamKey: '' };
+        } else {
+          const cleanTeam = ChallengeEngine.normalizeTeamName(state.authUi.teamName);
+          const cleanKey = ChallengeEngine.normalizeTeamKey(state.authUi.teamKey);
+          const slug = ChallengeEngine.teamSlug(cleanTeam);
+          if (cleanTeam.length < 2 || !slug) {
+            state.authUi.error = 'Bitte gib einen gültigen Teamnamen ein.';
+            render();
+            return;
+          }
+          if (!ChallengeEngine.isValidTeamKey(cleanKey)) {
+            state.authUi.error = 'Der Team-Schlüssel muss mindestens 4 Zeichen (Buchstaben/Ziffern) lang sein.';
+            render();
+            return;
+          }
+
+          state.authUi.busy = true;
+          state.authUi.error = null;
+          render();
+
+          const fullName = ChallengeEngine.buildFullName(cleanFirst, cleanLast);
+          const authRes = effectiveMode === 'CREATE'
+            ? await HighscoreServerClient.createTeam(cleanTeam, cleanKey, fullName, SERVER_URL)
+            : await HighscoreServerClient.verifyAndJoinTeam(cleanTeam, cleanKey, SERVER_URL);
+          state.authUi.busy = false;
+
+          if (authRes.status === 'SUCCESS' && authRes.team) {
+            ProgressStore.saveVerifiedTeam(authRes.team);
+            if (!state.registeredTeams.some((t) => t.slug === authRes.team.slug)) {
+              state.registeredTeams = [...state.registeredTeams, authRes.team]
+                .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+            }
+            nextProfile = { firstName: cleanFirst, lastName: cleanLast, teamName: authRes.team.name, teamKey: cleanKey };
+          } else if (authRes.status === 'INVALID_KEY') {
+            state.authUi.error = `Falscher Team-Schlüssel für „${cleanTeam}“! Bitte überprüfe den Schlüssel.`;
+            render();
+            return;
+          } else if (authRes.status === 'NOT_FOUND') {
+            state.authUi.error = `Team „${cleanTeam}“ wurde noch nicht gegründet. Wähle „Neues Team gründen“, um es mit deinem Schlüssel anzulegen.`;
+            render();
+            return;
+          } else if (authRes.status === 'ALREADY_EXISTS') {
+            state.authUi.error = `Ein Team mit dem Namen „${(authRes.team && authRes.team.name) || cleanTeam}“ existiert bereits. Wähle „Team beitreten“ und gib den passenden Schlüssel ein.`;
+            render();
+            return;
+          } else if (authRes.status === 'OFFLINE') {
+            const cached = effectiveMode === 'JOIN' ? ProgressStore.loadVerifiedTeam(slug) : null;
+            if (cached && ChallengeEngine.hashTeamKey(slug, cleanKey) === cached.keyHash) {
+              nextProfile = { firstName: cleanFirst, lastName: cleanLast, teamName: cached.name, teamKey: cleanKey };
+            } else {
+              state.authUi.error = 'Keine Verbindung zum Server – zum Gründen oder erstmaligen Beitreten eines Teams wird Internet benötigt.';
+              render();
+              return;
+            }
+          } else {
+            state.authUi.error = 'Bitte prüfe Teamname und Team-Schlüssel (Server nicht erreichbar).';
+            render();
+            return;
+          }
+        }
+
+        state.profile = ProgressStore.saveHighscoreProfile(nextProfile);
+        syncAuthUiFromProfile(false);
+
+        // If triggered from ResultScreen to claim points of the just-finished game:
+        if (state.result && !state.result.autoSubmitted && state.result.correctAnswers > 0 && state.result.roundScore > 0) {
+          const r = state.result;
+          const grade = r.universityGrade || GamificationEngine.calculateUniversityGrade(r.correctAnswers, r.totalQuestions);
+          const cleanTeam = ProgressStore.profileHasTeam(state.profile)
+            ? ChallengeEngine.normalizeTeamName(state.profile.teamName)
+            : '';
+          const entryId = ChallengeEngine.generateEntryId();
+          const globalEntry = {
+            playerName: ProgressStore.profileFullName(state.profile),
+            correctCount: r.correctAnswers,
+            totalQuestions: r.totalQuestions,
+            score: r.roundScore,
+            gradeText: grade.grade,
+            durationSeconds: 0,
+            timestampMillis: Date.now(),
+            roomCode: 'GLOBAL',
+            teamName: cleanTeam,
+            entryId,
+            gamesPlayed: 1,
+            gameMode: r.mode
+          };
+          ProgressStore.saveLocalChallengeEntry(globalEntry);
+          r.autoSubmitted = true;
+          r.entryId = entryId;
+          r.syncStatus = 'LOADING';
+          render();
+          const st = await HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL);
+          if (state.result && state.result.entryId === entryId) {
+            state.result.syncStatus = st;
+            render();
+          }
+          showToast(st === 'ONLINE' ? `+${r.roundScore} Punkte online gutgeschrieben! 🏆` : `+${r.roundScore} Punkte lokal gespeichert!`);
+        } else {
+          showToast('Anmeldung gespeichert!');
+          render();
+        }
+      };
+    }
+
     const resOpenLb = root.querySelector('#res-open-lb');
     if (resOpenLb) {
       resOpenLb.onclick = () => {
@@ -2083,10 +2460,11 @@
           cr.roomCode || ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE,
           cr.topicFilter,
           e ? e.totalQuestions : 9,
-          e ? e.playerName : (state.playerName || 'Ingenieur'),
-          e ? e.teamName : state.teamName,
+          e ? e.playerName : (ProgressStore.profileFullName(state.profile) || 'Dein Lernteam-Buddy'),
+          e ? e.teamName : (ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : ''),
           e ? e.correctCount : null,
-          e ? e.totalQuestions : null
+          e ? e.totalQuestions : null,
+          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamKey : ''
         );
         shareText('ThermoHelper Challenge-Ergebnis', txt);
       };
@@ -2097,31 +2475,9 @@
       btn.onclick = () => {
         state.challengeSubTab = btn.getAttribute('data-ch-subtab');
         render();
+        loadRegisteredTeams();
         if (state.challengeSubTab === 'TEAM_CHALLENGE' && state.teamBoard.status === 'IDLE') loadTeamChallengeBoard(true);
         if (state.challengeSubTab === 'GLOBAL_BOARD' && state.globalBoard.status === 'IDLE') loadGlobalLeaderboard(true);
-      };
-    });
-    const chPlayer = root.querySelector('#ch-player');
-    if (chPlayer) {
-      chPlayer.oninput = () => {
-        state.playerName = chPlayer.value.slice(0, 20);
-        ProgressStore.savePlayerName(state.playerName);
-      };
-    }
-    const chTeam = root.querySelector('#ch-team');
-    if (chTeam) {
-      chTeam.oninput = () => {
-        state.teamName = chTeam.value.slice(0, 22);
-        ProgressStore.saveTeamName(state.teamName);
-        const startBtn = root.querySelector('#btn-start-team-ch');
-        if (startBtn) startBtn.textContent = `▶ Für ${ChallengeEngine.normalizeTeamName(state.teamName) || 'Team Carnot'} punkten!`;
-      };
-    }
-    root.querySelectorAll('[data-preset-team]').forEach((btn) => {
-      btn.onclick = () => {
-        state.teamName = btn.getAttribute('data-preset-team');
-        ProgressStore.saveTeamName(state.teamName);
-        render();
       };
     });
     const chRoom = root.querySelector('#ch-room-code');
@@ -2157,8 +2513,11 @@
           ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE,
           state.selectedTopic,
           state.selectedQuestionCount,
-          ChallengeEngine.normalizePlayerName(state.playerName) || 'Dein Lernteam-Buddy',
-          ChallengeEngine.normalizeTeamName(state.teamName)
+          ProgressStore.profileFullName(state.profile) || 'Dein Lernteam-Buddy',
+          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : '',
+          null,
+          null,
+          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamKey : ''
         );
         shareText('ThermoHelper Team-Challenge', txt);
       };
@@ -2181,8 +2540,8 @@
           code,
           state.selectedTopic,
           state.selectedQuestionCount,
-          ChallengeEngine.normalizePlayerName(state.playerName) || 'Dein Lernteam-Buddy',
-          ChallengeEngine.normalizeTeamName(state.teamName)
+          ProgressStore.profileFullName(state.profile) || 'Dein Lernteam-Buddy',
+          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : ''
         );
         shareText(`ThermoHelper Raum ${code}`, txt);
       };
@@ -2201,12 +2560,13 @@
           const cr = state.challengeResult;
           cr.syncStatus = 'LOADING';
           render();
-          const local = ProgressStore.loadLocalEntriesForRoom(cr.roomCode);
+          const localKey = cr.isOpenTeamChallenge ? 'GLOBAL' : cr.roomCode;
+          const local = ProgressStore.loadRawLocalEntriesForRoom(localKey);
           const remote = cr.isOpenTeamChallenge
             ? await HighscoreServerClient.fetchTeamChallengeEntries(SERVER_URL)
             : await HighscoreServerClient.fetchChallengeRoom(cr.roomCode, SERVER_URL);
-          const merged = [...remote.entries, ...local];
-          cr.rankedEntries = ChallengeEngine.rankEntries(merged, true);
+          const merged = ChallengeEngine.deduplicateRawEntries([...remote.entries, ...local]);
+          cr.rankedEntries = ChallengeEngine.aggregatePlayerStandings(merged);
           cr.rawTeamEntries = merged;
           cr.syncStatus = remote.status;
           cr.syncMessage = remote.message;
@@ -2215,15 +2575,7 @@
       };
     });
 
-    // Team ranking mode & expand
-    root.querySelectorAll('[data-team-rank-mode]').forEach((btn) => {
-      btn.onclick = () => {
-        const [prefix, mode] = btn.getAttribute('data-team-rank-mode').split(':');
-        if (prefix === 'cr-team' && state.challengeResult) state.challengeResult.teamRankingMode = mode;
-        else state.teamRankingMode = mode;
-        render();
-      };
-    });
+    // Team expand
     root.querySelectorAll('[data-toggle-team-expand]').forEach((el) => {
       el.onclick = () => {
         const val = el.getAttribute('data-toggle-team-expand');
@@ -2243,7 +2595,7 @@
     root.querySelectorAll('[data-pnp-player]').forEach((inp) => {
       inp.oninput = () => {
         const idx = Number(inp.getAttribute('data-pnp-player'));
-        state.localPlayers[idx] = inp.value.slice(0, 20);
+        state.localPlayers[idx] = inp.value.slice(0, 36);
       };
     });
     root.querySelectorAll('[data-pnp-remove]').forEach((btn) => {
@@ -2376,10 +2728,17 @@
         state.challengeSubTab = 'ONLINE_ROOM';
         state.currentTab = 'challenge';
         render();
+        loadRegisteredTeams();
         loadRoomLeaderboard(state.roomCodeInput);
       } else if (tabParam && ['home', 'challenge', 'atlas', 'profile'].includes(tabParam)) {
         state.currentTab = tabParam;
         render();
+        if (tabParam === 'challenge') {
+          loadRegisteredTeams();
+          loadTeamChallengeBoard(true);
+        } else if (tabParam === 'profile') {
+          loadRegisteredTeams();
+        }
       } else {
         render();
       }

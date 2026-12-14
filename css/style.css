@@ -968,3 +968,19 @@ body.dark .badge-card.locked { opacity: 0.74; }
   border: 1.5px solid rgba(0, 128, 164, 0.35);
 }
 .grade-big { font-size: 42px; font-weight: 900; line-height: 1.05; color: var(--primary); }
+
+/* Highscore Auth Form Helpers */
+.name-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.field-error {
+  background: rgba(220, 38, 38, 0.11);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  color: var(--coral);
+  border-radius: 12px;
+  padding: 9px 11px;
+  font-size: 12.5px;
+  font-weight: 700;
+}

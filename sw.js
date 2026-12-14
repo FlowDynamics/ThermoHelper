@@ -1,5 +1,5 @@
 /* ThermoHelper PWA Service Worker – 100 % Offline-fähig im Hörsaal & Zug */
-const CACHE_NAME = 'thermohelper-pwa-v1.1.1';
+const CACHE_NAME = 'thermohelper-pwa-v1.3.0';
 const APP_SHELL = [
   './',
   './index.html',
