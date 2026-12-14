@@ -496,6 +496,10 @@
   // --- 4. Challenge Engine ---
   const ChallengeEngine = {
     OPEN_TEAM_CHALLENGE_CODE: 'WIB21-TEAM',
+    SUPER_USER_KEY: 'frank_rueckert',
+    SUPER_USER_USERNAME: 'Frank.Rueckert',
+    RESET_CODE_VALIDITY_MS: 15 * 60 * 1000,
+    PASSWORD_HASH_ITERATIONS: 1000,
     CODE_PREFIXES: ['THERM', 'CARN', 'OTTO', 'WIB21', 'DAMPF', 'EXERG'],
     TOPIC_FILTERS: [
       { id: 'ALL', label: 'Alle Kapitel (K0–K8)', shortLabel: 'Alle (K0–K8)' },
@@ -527,6 +531,114 @@
 
     isValidFullName(firstName, lastName) {
       return this.isValidNamePart(firstName) && this.isValidNamePart(lastName);
+    },
+
+    buildUsername(firstName, lastName) {
+      const f = this.normalizeNamePart(firstName).replace(/ /g, '-');
+      const l = this.normalizeNamePart(lastName).replace(/ /g, '-');
+      return (f && l) ? `${f}.${l}` : '';
+    },
+
+    slugSegment(raw) {
+      return this.normalizeNamePart(raw)
+        .toLowerCase()
+        .replace(/ä/g, 'ae')
+        .replace(/ö/g, 'oe')
+        .replace(/ü/g, 'ue')
+        .replace(/ß/g, 'ss')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 24)
+        .replace(/^-+|-+$/g, '');
+    },
+
+    userKeyFromNames(firstName, lastName) {
+      const f = this.slugSegment(firstName);
+      const l = this.slugSegment(lastName);
+      return (f && l) ? `${f}_${l}` : '';
+    },
+
+    userKeyFromUsername(rawInput) {
+      const trimmed = String(rawInput || '').trim();
+      if (!trimmed) return '';
+      if (trimmed.includes('_') && !trimmed.includes('.') && !trimmed.includes(' ')) {
+        const idx = trimmed.indexOf('_');
+        return this.userKeyFromNames(trimmed.slice(0, idx), trimmed.slice(idx + 1));
+      }
+      const dotParts = trimmed.split('.').map((p) => p.trim()).filter(Boolean);
+      if (dotParts.length >= 2) {
+        return this.userKeyFromNames(dotParts[0], dotParts.slice(1).join('-'));
+      }
+      const spaceParts = trimmed.split(/\s+/).filter(Boolean);
+      if (spaceParts.length >= 2) {
+        return this.userKeyFromNames(spaceParts[0], spaceParts.slice(1).join('-'));
+      }
+      return '';
+    },
+
+    isSuperUser(userKeyOrUsername) {
+      const direct = String(userKeyOrUsername || '').trim().toLowerCase();
+      if (direct === this.SUPER_USER_KEY || direct === this.SUPER_USER_USERNAME.toLowerCase()) return true;
+      return this.userKeyFromUsername(userKeyOrUsername) === this.SUPER_USER_KEY;
+    },
+
+    normalizeEmail(raw) {
+      return String(raw || '').trim().toLowerCase().slice(0, 80);
+    },
+
+    isValidEmail(raw) {
+      const clean = this.normalizeEmail(raw);
+      return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
+    },
+
+    normalizeMatriculationNumber(raw) {
+      return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 20);
+    },
+
+    isValidMatriculationNumber(raw) {
+      return this.normalizeMatriculationNumber(raw).length >= 4;
+    },
+
+    isValidPassword(raw) {
+      const str = String(raw || '');
+      return str.length >= 6 && str.length <= 64;
+    },
+
+    sha256Hex(input) {
+      return sha256Hex(String(input || ''));
+    },
+
+    generateSalt() {
+      const bytes = new Uint8Array(16);
+      if (typeof global !== 'undefined' && global.crypto && typeof global.crypto.getRandomValues === 'function') {
+        global.crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+      }
+      return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+    },
+
+    hashPassword(userKey, rawPassword, salt) {
+      const key = String(userKey || '').trim().toLowerCase();
+      let h = sha256Hex(`thermo_v1:${key}:${salt}:${rawPassword}`);
+      for (let i = 0; i < this.PASSWORD_HASH_ITERATIONS; i++) {
+        h = sha256Hex(`${h}:${salt}`);
+      }
+      return h;
+    },
+
+    verifyPassword(userKey, rawPassword, salt, expectedHash) {
+      if (!String(salt || '').trim() || !String(expectedHash || '').trim() || !rawPassword) return false;
+      return this.hashPassword(userKey, rawPassword, salt) === expectedHash;
+    },
+
+    generateResetCode() {
+      return String(100000 + Math.floor(Math.random() * 900000));
+    },
+
+    hashResetCode(userKey, code) {
+      const key = String(userKey || '').trim().toLowerCase();
+      return sha256Hex(`reset:${key}:${String(code || '').trim()}`);
     },
 
     normalizePlayerName(raw) {
@@ -660,6 +772,9 @@
         const gamesPlayed = group.reduce((s, x) => s + Math.max(1, Number(x.gamesPlayed) || 1), 0);
         const gradeText = GamificationEngine.calculateUniversityGrade(totalCorrect, totalQuestions).grade;
 
+        const avatarEntry = sortedByTime.find((x) => String(x.avatarBase64 || '').trim().length > 0);
+        const keyEntry = sortedByTime.find((x) => String(x.userKey || '').trim().length > 0);
+
         aggregated.push({
           playerName: displayName,
           correctCount: totalCorrect,
@@ -672,7 +787,9 @@
           teamName: latestTeam,
           entryId: '',
           gamesPlayed,
-          gameMode: ''
+          gameMode: '',
+          userKey: keyEntry ? keyEntry.userKey : '',
+          avatarBase64: avatarEntry ? avatarEntry.avatarBase64 : ''
         });
       }
 
@@ -765,6 +882,137 @@
       return standings;
     },
 
+    buildLeaderboardFromUsers(users) {
+      const list = (users || [])
+        .filter((u) => u && ((Number(u.gamesPlayed) || 0) > 0 || (Number(u.totalScore) || 0) > 0))
+        .map((u) => {
+          const totalCorrect = Number(u.totalCorrect) || 0;
+          const safeTotalQ = Math.max(Number(u.totalQuestions) || 0, totalCorrect > 0 ? totalCorrect : 1);
+          const grade = GamificationEngine.calculateUniversityGrade(totalCorrect, safeTotalQ).grade;
+          const hasTeam = !!(this.normalizeTeamName(u.teamName) && this.isValidTeamKey(u.teamKey));
+          const fullName = this.buildFullName(u.firstName, u.lastName) || u.username || u.userKey;
+          return {
+            playerName: fullName,
+            correctCount: totalCorrect,
+            totalQuestions: safeTotalQ,
+            score: Number(u.totalScore) || 0,
+            gradeText: grade,
+            durationSeconds: 0,
+            timestampMillis: Number(u.updatedAt) || 0,
+            roomCode: 'GLOBAL',
+            teamName: hasTeam ? this.normalizeTeamName(u.teamName) : '',
+            entryId: u.userKey || '',
+            gamesPlayed: Math.max(1, Number(u.gamesPlayed) || 1),
+            gameMode: '',
+            userKey: u.userKey || '',
+            avatarBase64: u.avatarBase64 || ''
+          };
+        });
+
+      list.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
+        const accA = this.entryAccuracyPercent(a);
+        const accB = this.entryAccuracyPercent(b);
+        if (accB !== accA) return accB - accA;
+        if (b.gamesPlayed !== a.gamesPlayed) return b.gamesPlayed - a.gamesPlayed;
+        return a.playerName.toLowerCase().localeCompare(b.playerName.toLowerCase());
+      });
+      return list;
+    },
+
+    buildTeamStandingsFromUsers(users) {
+      const groups = new Map();
+      for (const u of (users || [])) {
+        if (!u) continue;
+        const cleanTeam = this.normalizeTeamName(u.teamName);
+        const hasTeam = !!(cleanTeam && this.isValidTeamKey(u.teamKey));
+        if (!hasTeam) continue;
+        if ((Number(u.teamScore) || 0) <= 0 && (Number(u.teamGamesPlayed) || 0) <= 0) continue;
+        const slug = this.teamSlug(cleanTeam);
+        if (!slug) continue;
+        if (!groups.has(slug)) groups.set(slug, []);
+        groups.get(slug).push(u);
+      }
+
+      const standings = [];
+      for (const membersRaw of groups.values()) {
+        const memberEntries = membersRaw.map((u) => {
+          const teamCorrect = Number(u.teamCorrect) || 0;
+          const safeQ = Math.max(Number(u.teamQuestions) || 0, teamCorrect > 0 ? teamCorrect : 1);
+          const grade = GamificationEngine.calculateUniversityGrade(teamCorrect, safeQ).grade;
+          const fullName = this.buildFullName(u.firstName, u.lastName) || u.username || u.userKey;
+          return {
+            playerName: fullName,
+            correctCount: teamCorrect,
+            totalQuestions: safeQ,
+            score: Number(u.teamScore) || 0,
+            gradeText: grade,
+            durationSeconds: 0,
+            timestampMillis: Number(u.updatedAt) || 0,
+            roomCode: this.OPEN_TEAM_CHALLENGE_CODE,
+            teamName: this.normalizeTeamName(u.teamName),
+            entryId: u.userKey || '',
+            gamesPlayed: Math.max(1, Number(u.teamGamesPlayed) || 1),
+            gameMode: '',
+            userKey: u.userKey || '',
+            avatarBase64: u.avatarBase64 || ''
+          };
+        });
+
+        memberEntries.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
+          const accDiff = this.entryAccuracyPercent(b) - this.entryAccuracyPercent(a);
+          if (accDiff !== 0) return accDiff;
+          return a.playerName.toLowerCase().localeCompare(b.playerName.toLowerCase());
+        });
+
+        if (memberEntries.length === 0) continue;
+
+        const counts = new Map();
+        for (const u of membersRaw) {
+          const tn = this.normalizeTeamName(u.teamName);
+          counts.set(tn, (counts.get(tn) || 0) + 1);
+        }
+        let displayTeamName = this.normalizeTeamName(membersRaw[0].teamName);
+        let maxCnt = -1;
+        for (const [tn, cnt] of counts.entries()) {
+          if (cnt > maxCnt || (cnt === maxCnt && tn > displayTeamName)) {
+            maxCnt = cnt;
+            displayTeamName = tn;
+          }
+        }
+
+        const totalScore = memberEntries.reduce((s, e) => s + e.score, 0);
+        const totalGamesPlayed = memberEntries.reduce((s, e) => s + e.gamesPlayed, 0);
+        const sumCorrect = memberEntries.reduce((s, e) => s + e.correctCount, 0);
+        const sumTotal = memberEntries.reduce((s, e) => s + e.totalQuestions, 0);
+        const averageAccuracyPercent = sumTotal > 0 ? Math.round((sumCorrect / sumTotal) * 100) : 0;
+        const top = memberEntries[0];
+
+        standings.push({
+          teamName: displayTeamName,
+          memberCount: memberEntries.length,
+          totalScore,
+          averageAccuracyPercent,
+          bestMemberName: top.playerName,
+          bestMemberScore: top.score,
+          members: memberEntries,
+          totalGamesPlayed
+        });
+      }
+
+      standings.sort((a, b) => {
+        if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
+        if (b.averageAccuracyPercent !== a.averageAccuracyPercent) return b.averageAccuracyPercent - a.averageAccuracyPercent;
+        if (b.memberCount !== a.memberCount) return b.memberCount - a.memberCount;
+        return a.teamName.toLowerCase().localeCompare(b.teamName.toLowerCase());
+      });
+
+      return standings;
+    },
+
     buildShareInviteText(roomCode, topicFilterId, questionCount, playerName, teamName = '', correctCount = null, totalQuestions = null, teamKey = '') {
       const tf = this.TOPIC_FILTERS.find((t) => t.id === topicFilterId) || this.TOPIC_FILTERS[0];
       const teamSuffix = teamName ? ` (${teamName})` : '';
@@ -818,9 +1066,445 @@
         timestamp: entry.timestampMillis,
         roomCode: entry.roomCode,
         entryId: entry.entryId || '',
-        gameMode: entry.gameMode || ''
+        gameMode: entry.gameMode || '',
+        userKey: entry.userKey || '',
+        avatarBase64: entry.avatarBase64 || ''
       };
       return this._sendJson('POST', endpoint, payload);
+    },
+
+    _userAccountToJson(u) {
+      return {
+        userKey: u.userKey,
+        username: u.username,
+        firstName: u.firstName,
+        lastName: u.lastName,
+        email: u.email,
+        matriculationNumber: u.matriculationNumber || '',
+        avatarBase64: u.avatarBase64 || '',
+        passwordHash: u.passwordHash,
+        passwordSalt: u.passwordSalt,
+        role: u.role || 'user',
+        teamName: u.teamName || '',
+        teamKey: u.teamKey || '',
+        totalScore: Number(u.totalScore) || 0,
+        totalCorrect: Number(u.totalCorrect) || 0,
+        totalQuestions: Number(u.totalQuestions) || 0,
+        gamesPlayed: Number(u.gamesPlayed) || 0,
+        teamScore: Number(u.teamScore) || 0,
+        teamCorrect: Number(u.teamCorrect) || 0,
+        teamQuestions: Number(u.teamQuestions) || 0,
+        teamGamesPlayed: Number(u.teamGamesPlayed) || 0,
+        createdAt: Number(u.createdAt) || 0,
+        updatedAt: Number(u.updatedAt) || 0,
+        resetCodeHash: u.resetCodeHash || '',
+        resetCodeExpiresAt: Number(u.resetCodeExpiresAt) || 0,
+        resetRequestedAt: Number(u.resetRequestedAt) || 0
+      };
+    },
+
+    _parseUserAccount(obj, fallbackKey = '') {
+      if (!obj || typeof obj !== 'object') return null;
+      const userKey = String(obj.userKey || fallbackKey || '').trim() || fallbackKey;
+      const username = String(obj.username || '').trim();
+      const passwordHash = String(obj.passwordHash || '').trim();
+      if (!userKey || !username || !passwordHash) return null;
+      return {
+        userKey,
+        username,
+        firstName: String(obj.firstName || '').trim(),
+        lastName: String(obj.lastName || '').trim(),
+        email: String(obj.email || '').trim(),
+        matriculationNumber: String(obj.matriculationNumber || '').trim(),
+        avatarBase64: String(obj.avatarBase64 || ''),
+        passwordHash,
+        passwordSalt: String(obj.passwordSalt || '').trim(),
+        role: String(obj.role || 'user').trim() || 'user',
+        teamName: String(obj.teamName || '').trim(),
+        teamKey: String(obj.teamKey || '').trim(),
+        totalScore: Number(obj.totalScore) || 0,
+        totalCorrect: Number(obj.totalCorrect) || 0,
+        totalQuestions: Number(obj.totalQuestions) || 0,
+        gamesPlayed: Number(obj.gamesPlayed) || 0,
+        teamScore: Number(obj.teamScore) || 0,
+        teamCorrect: Number(obj.teamCorrect) || 0,
+        teamQuestions: Number(obj.teamQuestions) || 0,
+        teamGamesPlayed: Number(obj.teamGamesPlayed) || 0,
+        createdAt: Number(obj.createdAt) || 0,
+        updatedAt: Number(obj.updatedAt) || 0,
+        resetCodeHash: String(obj.resetCodeHash || '').trim(),
+        resetCodeExpiresAt: Number(obj.resetCodeExpiresAt) || 0,
+        resetRequestedAt: Number(obj.resetRequestedAt) || 0
+      };
+    },
+
+    async fetchAllUsers(baseUrl = this.DEFAULT_BASE_URL) {
+      const { data, status } = await this._getJson(this._v2Endpoint(baseUrl, 'users.json'));
+      if (status !== 'ONLINE' || !data || typeof data !== 'object') {
+        return { users: [], status };
+      }
+      const list = [];
+      for (const key of Object.keys(data)) {
+        const parsed = this._parseUserAccount(data[key], key);
+        if (parsed) list.push(parsed);
+      }
+      return { users: list, status: 'ONLINE' };
+    },
+
+    async fetchUserByKey(userKey, baseUrl = this.DEFAULT_BASE_URL) {
+      const cleanKey = String(userKey || '').trim().toLowerCase();
+      if (!cleanKey) return { account: null, status: 'ONLINE' };
+      const { data, status } = await this._getJson(this._v2Endpoint(baseUrl, `users/${cleanKey}.json`));
+      if (status !== 'ONLINE' || !data || typeof data !== 'object') {
+        return { account: null, status };
+      }
+      return { account: this._parseUserAccount(data, cleanKey), status: 'ONLINE' };
+    },
+
+    async _resolveUserByLoginInput(loginInput, baseUrl = this.DEFAULT_BASE_URL) {
+      const clean = String(loginInput || '').trim();
+      if (!clean) return { account: null, status: 'ONLINE' };
+      if (clean.includes('@')) {
+        const targetEmail = ChallengeEngine.normalizeEmail(clean);
+        const { users, status } = await this.fetchAllUsers(baseUrl);
+        if (status !== 'ONLINE') return { account: null, status };
+        const found = users.find((u) => ChallengeEngine.normalizeEmail(u.email) === targetEmail) || null;
+        return { account: found, status: 'ONLINE' };
+      }
+      const userKey = ChallengeEngine.userKeyFromUsername(clean);
+      if (!userKey) return { account: null, status: 'ONLINE' };
+      return this.fetchUserByKey(userKey, baseUrl);
+    },
+
+    async registerUser({ firstName, lastName, email, matriculationNumber, rawPassword, avatarBase64 = '', teamName = '', teamKey = '' }, baseUrl = this.DEFAULT_BASE_URL) {
+      const cleanFirst = ChallengeEngine.normalizeNamePart(firstName);
+      const cleanLast = ChallengeEngine.normalizeNamePart(lastName);
+      const cleanEmail = ChallengeEngine.normalizeEmail(email);
+      const cleanMatrikel = ChallengeEngine.normalizeMatriculationNumber(matriculationNumber);
+      const cleanTeam = ChallengeEngine.normalizeTeamName(teamName);
+      const cleanTeamKey = ChallengeEngine.normalizeTeamKey(teamKey);
+
+      if (!ChallengeEngine.isValidFullName(cleanFirst, cleanLast) ||
+          !ChallengeEngine.isValidEmail(cleanEmail) ||
+          !ChallengeEngine.isValidMatriculationNumber(cleanMatrikel) ||
+          !ChallengeEngine.isValidPassword(rawPassword)) {
+        return { status: 'INVALID_INPUT', account: null };
+      }
+
+      const userKey = ChallengeEngine.userKeyFromNames(cleanFirst, cleanLast);
+      const username = ChallengeEngine.buildUsername(cleanFirst, cleanLast);
+      if (!userKey || !username) return { status: 'INVALID_INPUT', account: null };
+
+      const { account: existing, status: getStatus } = await this.fetchUserByKey(userKey, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', account: null };
+      if (existing) return { status: 'USER_EXISTS', account: existing };
+
+      const now = Date.now();
+      const salt = ChallengeEngine.generateSalt();
+      const passHash = ChallengeEngine.hashPassword(userKey, rawPassword, salt);
+      const role = ChallengeEngine.isSuperUser(userKey) ? 'superadmin' : 'user';
+
+      const account = {
+        userKey,
+        username,
+        firstName: cleanFirst,
+        lastName: cleanLast,
+        email: cleanEmail,
+        matriculationNumber: cleanMatrikel,
+        avatarBase64: avatarBase64 || '',
+        passwordHash: passHash,
+        passwordSalt: salt,
+        role,
+        teamName: cleanTeam,
+        teamKey: cleanTeamKey,
+        totalScore: 0,
+        totalCorrect: 0,
+        totalQuestions: 0,
+        gamesPlayed: 0,
+        teamScore: 0,
+        teamCorrect: 0,
+        teamQuestions: 0,
+        teamGamesPlayed: 0,
+        createdAt: now,
+        updatedAt: now,
+        resetCodeHash: '',
+        resetCodeExpiresAt: 0,
+        resetRequestedAt: 0
+      };
+
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${userKey}.json`), this._userAccountToJson(account));
+      if (putStatus === 'ONLINE') return { status: 'SUCCESS', account };
+      if (putStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      return { status: 'OFFLINE', account: null };
+    },
+
+    async loginUser(loginInput, rawPassword, baseUrl = this.DEFAULT_BASE_URL) {
+      if (!String(loginInput || '').trim() || !rawPassword) {
+        return { status: 'INVALID_INPUT', account: null };
+      }
+      const { account, status: getStatus } = await this._resolveUserByLoginInput(loginInput, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', account: null };
+      if (!account) return { status: 'USER_NOT_FOUND', account: null };
+
+      if (ChallengeEngine.verifyPassword(account.userKey, rawPassword, account.passwordSalt, account.passwordHash)) {
+        return { status: 'SUCCESS', account };
+      }
+      return { status: 'INVALID_PASSWORD', account: null };
+    },
+
+    async updateUserAccount(account, baseUrl = this.DEFAULT_BASE_URL) {
+      const cleanKey = String(account && account.userKey || '').trim().toLowerCase();
+      if (!cleanKey) return { account: null, status: 'OFFLINE_LOCAL' };
+      const updated = { ...account, updatedAt: Date.now() };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${cleanKey}.json`), this._userAccountToJson(updated));
+      return { account: putStatus === 'ONLINE' ? updated : null, status: putStatus };
+    },
+
+    async creditUserScore(userKey, roundScore, correctCount, totalQuestions, baseUrl = this.DEFAULT_BASE_URL) {
+      const { account: fresh, status: getStatus } = await this.fetchUserByKey(userKey, baseUrl);
+      if (getStatus !== 'ONLINE' || !fresh) {
+        return { account: null, status: getStatus };
+      }
+      const now = Date.now();
+      const addPts = Math.max(0, Number(roundScore) || 0);
+      const addCorrect = Math.max(0, Number(correctCount) || 0);
+      const addTotal = Math.max(0, Number(totalQuestions) || 0);
+      const hasTeam = ProgressStore.accountHasTeam(fresh);
+      const updated = {
+        ...fresh,
+        totalScore: Math.max(0, (Number(fresh.totalScore) || 0) + addPts),
+        totalCorrect: Math.max(0, (Number(fresh.totalCorrect) || 0) + addCorrect),
+        totalQuestions: Math.max(0, (Number(fresh.totalQuestions) || 0) + addTotal),
+        gamesPlayed: (Number(fresh.gamesPlayed) || 0) + 1,
+        teamScore: hasTeam ? Math.max(0, (Number(fresh.teamScore) || 0) + addPts) : (Number(fresh.teamScore) || 0),
+        teamCorrect: hasTeam ? Math.max(0, (Number(fresh.teamCorrect) || 0) + addCorrect) : (Number(fresh.teamCorrect) || 0),
+        teamQuestions: hasTeam ? Math.max(0, (Number(fresh.teamQuestions) || 0) + addTotal) : (Number(fresh.teamQuestions) || 0),
+        teamGamesPlayed: hasTeam ? (Number(fresh.teamGamesPlayed) || 0) + 1 : (Number(fresh.teamGamesPlayed) || 0),
+        updatedAt: now
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${fresh.userKey}.json`), this._userAccountToJson(updated));
+      return { account: putStatus === 'ONLINE' ? updated : null, status: putStatus };
+    },
+
+    async resetUserScore(userKey, baseUrl = this.DEFAULT_BASE_URL) {
+      const { account: fresh, status: getStatus } = await this.fetchUserByKey(userKey, baseUrl);
+      if (getStatus !== 'ONLINE' || !fresh) {
+        return { account: null, status: getStatus };
+      }
+      const updated = {
+        ...fresh,
+        totalScore: 0,
+        totalCorrect: 0,
+        totalQuestions: 0,
+        gamesPlayed: 0,
+        teamScore: 0,
+        teamCorrect: 0,
+        teamQuestions: 0,
+        teamGamesPlayed: 0,
+        updatedAt: Date.now()
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${fresh.userKey}.json`), this._userAccountToJson(updated));
+      return { account: putStatus === 'ONLINE' ? updated : null, status: putStatus };
+    },
+
+    async fetchResetWebhookUrl(baseUrl = this.DEFAULT_BASE_URL) {
+      const { data, status } = await this._getJson(this._v2Endpoint(baseUrl, 'config.json'));
+      if (status !== 'ONLINE' || !data || typeof data !== 'object') return '';
+      return String(data.resetWebhookUrl || '').trim();
+    },
+
+    async saveResetWebhookUrl(webhookUrl, baseUrl = this.DEFAULT_BASE_URL) {
+      return this._sendJson('PUT', this._v2Endpoint(baseUrl, 'config.json'), {
+        resetWebhookUrl: String(webhookUrl || '').trim(),
+        updatedAt: Date.now()
+      });
+    },
+
+    async _sendResetEmailViaWebhook(webhookUrl, toEmail, username, resetCode) {
+      const cleanUrl = String(webhookUrl || '').trim();
+      if (!cleanUrl.startsWith('http')) return false;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), this.TIMEOUT_MS);
+      try {
+        const res = await fetch(cleanUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
+          body: JSON.stringify({
+            to: toEmail,
+            username,
+            code: resetCode,
+            appName: 'ThermoHelper (WIB21-360)'
+          }),
+          signal: ctrl.signal
+        });
+        return res.ok;
+      } catch (_err) {
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
+    async requestPasswordReset(loginOrEmail, emailInput, baseUrl = this.DEFAULT_BASE_URL) {
+      const cleanEmail = ChallengeEngine.normalizeEmail(emailInput);
+      if (!String(loginOrEmail || '').trim() || !ChallengeEngine.isValidEmail(cleanEmail)) {
+        return { status: 'INVALID_INPUT', account: null, emailSent: false };
+      }
+      const { account: user, status: getStatus } = await this._resolveUserByLoginInput(loginOrEmail, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null, emailSent: false };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', account: null, emailSent: false };
+      if (!user) return { status: 'USER_NOT_FOUND', account: null, emailSent: false };
+
+      if (ChallengeEngine.normalizeEmail(user.email) !== cleanEmail) {
+        return { status: 'EMAIL_MISMATCH', account: null, emailSent: false };
+      }
+
+      const code = ChallengeEngine.generateResetCode();
+      const now = Date.now();
+      const updated = {
+        ...user,
+        resetCodeHash: ChallengeEngine.hashResetCode(user.userKey, code),
+        resetCodeExpiresAt: now + ChallengeEngine.RESET_CODE_VALIDITY_MS,
+        resetRequestedAt: now,
+        updatedAt: now
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${user.userKey}.json`), this._userAccountToJson(updated));
+      if (putStatus !== 'ONLINE') {
+        return { status: putStatus === 'AUTH_REQUIRED' ? 'AUTH_REQUIRED' : 'OFFLINE', account: null, emailSent: false };
+      }
+
+      const webhookUrl = await this.fetchResetWebhookUrl(baseUrl);
+      const emailSent = webhookUrl
+        ? await this._sendResetEmailViaWebhook(webhookUrl, updated.email, updated.username, code)
+        : false;
+      return { status: 'SUCCESS', account: updated, emailSent };
+    },
+
+    async completePasswordReset(loginOrEmail, resetCode, newPassword, baseUrl = this.DEFAULT_BASE_URL) {
+      if (!String(loginOrEmail || '').trim() || String(resetCode || '').trim().length < 6 || !ChallengeEngine.isValidPassword(newPassword)) {
+        return { status: 'INVALID_INPUT', account: null };
+      }
+      const { account: user, status: getStatus } = await this._resolveUserByLoginInput(loginOrEmail, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', account: null };
+      if (!user) return { status: 'USER_NOT_FOUND', account: null };
+
+      const now = Date.now();
+      if (!user.resetCodeHash || !user.resetCodeExpiresAt || now > user.resetCodeExpiresAt) {
+        return { status: 'RESET_CODE_EXPIRED', account: null };
+      }
+      if (ChallengeEngine.hashResetCode(user.userKey, resetCode) !== user.resetCodeHash) {
+        return { status: 'INVALID_RESET_CODE', account: null };
+      }
+
+      const newSalt = ChallengeEngine.generateSalt();
+      const newHash = ChallengeEngine.hashPassword(user.userKey, newPassword, newSalt);
+      const updated = {
+        ...user,
+        passwordSalt: newSalt,
+        passwordHash: newHash,
+        resetCodeHash: '',
+        resetCodeExpiresAt: 0,
+        resetRequestedAt: 0,
+        updatedAt: now
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${user.userKey}.json`), this._userAccountToJson(updated));
+      if (putStatus === 'ONLINE') return { status: 'SUCCESS', account: updated };
+      if (putStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      return { status: 'OFFLINE', account: null };
+    },
+
+    async adminChangeUserPassword(targetUserKey, newPassword, baseUrl = this.DEFAULT_BASE_URL) {
+      if (!ChallengeEngine.isValidPassword(newPassword)) {
+        return { status: 'INVALID_INPUT', account: null };
+      }
+      const { account: user, status: getStatus } = await this.fetchUserByKey(targetUserKey, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', account: null };
+      if (!user) return { status: 'USER_NOT_FOUND', account: null };
+
+      const newSalt = ChallengeEngine.generateSalt();
+      const newHash = ChallengeEngine.hashPassword(user.userKey, newPassword, newSalt);
+      const updated = {
+        ...user,
+        passwordSalt: newSalt,
+        passwordHash: newHash,
+        resetCodeHash: '',
+        resetCodeExpiresAt: 0,
+        resetRequestedAt: 0,
+        updatedAt: Date.now()
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${user.userKey}.json`), this._userAccountToJson(updated));
+      if (putStatus === 'ONLINE') return { status: 'SUCCESS', account: updated };
+      if (putStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      return { status: 'OFFLINE', account: null };
+    },
+
+    async adminGenerateResetCode(targetUserKey, baseUrl = this.DEFAULT_BASE_URL) {
+      const { account: user, status: getStatus } = await this.fetchUserByKey(targetUserKey, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null, emailSent: false, generatedResetCode: '' };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', account: null, emailSent: false, generatedResetCode: '' };
+      if (!user) return { status: 'USER_NOT_FOUND', account: null, emailSent: false, generatedResetCode: '' };
+
+      const code = ChallengeEngine.generateResetCode();
+      const now = Date.now();
+      const updated = {
+        ...user,
+        resetCodeHash: ChallengeEngine.hashResetCode(user.userKey, code),
+        resetCodeExpiresAt: now + ChallengeEngine.RESET_CODE_VALIDITY_MS,
+        resetRequestedAt: now,
+        updatedAt: now
+      };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${user.userKey}.json`), this._userAccountToJson(updated));
+      if (putStatus !== 'ONLINE') {
+        return {
+          status: putStatus === 'AUTH_REQUIRED' ? 'AUTH_REQUIRED' : 'OFFLINE',
+          account: null,
+          emailSent: false,
+          generatedResetCode: ''
+        };
+      }
+      const webhookUrl = await this.fetchResetWebhookUrl(baseUrl);
+      const emailSent = (webhookUrl && ChallengeEngine.isValidEmail(updated.email))
+        ? await this._sendResetEmailViaWebhook(webhookUrl, updated.email, updated.username, code)
+        : false;
+      return { status: 'SUCCESS', account: updated, emailSent, generatedResetCode: code };
+    },
+
+    async adminSetUserScore(targetUserKey, newTotalScore, baseUrl = this.DEFAULT_BASE_URL) {
+      const safeScore = Math.max(0, Number(newTotalScore) || 0);
+      const { account: user, status: getStatus } = await this.fetchUserByKey(targetUserKey, baseUrl);
+      if (getStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      if (getStatus === 'OFFLINE_LOCAL') return { status: 'OFFLINE', account: null };
+      if (!user) return { status: 'USER_NOT_FOUND', account: null };
+
+      const delta = safeScore - (Number(user.totalScore) || 0);
+      const hasTeam = ProgressStore.accountHasTeam(user);
+      const updated = safeScore === 0
+        ? {
+            ...user,
+            totalScore: 0,
+            totalCorrect: 0,
+            totalQuestions: 0,
+            gamesPlayed: 0,
+            teamScore: 0,
+            teamCorrect: 0,
+            teamQuestions: 0,
+            teamGamesPlayed: 0,
+            updatedAt: Date.now()
+          }
+        : {
+            ...user,
+            totalScore: safeScore,
+            teamScore: hasTeam ? Math.max(0, (Number(user.teamScore) || 0) + delta) : (Number(user.teamScore) || 0),
+            updatedAt: Date.now()
+          };
+      const putStatus = await this._sendJson('PUT', this._v2Endpoint(baseUrl, `users/${user.userKey}.json`), this._userAccountToJson(updated));
+      if (putStatus === 'ONLINE') return { status: 'SUCCESS', account: updated };
+      if (putStatus === 'AUTH_REQUIRED') return { status: 'AUTH_REQUIRED', account: null };
+      return { status: 'OFFLINE', account: null };
     },
 
     async _sendJson(method, endpoint, payload) {
@@ -1016,7 +1700,9 @@
           teamName: String(item.team || '').trim(),
           entryId: String(item.entryId || '').trim(),
           gamesPlayed: Math.max(1, Number(item.gamesPlayed) || 1),
-          gameMode: String(item.gameMode || '').trim()
+          gameMode: String(item.gameMode || '').trim(),
+          userKey: String(item.userKey || '').trim(),
+          avatarBase64: String(item.avatarBase64 || '')
         });
       }
       return result;
@@ -1027,11 +1713,42 @@
   const STORAGE_KEYS = {
     PROGRESS: 'thermohelper_progress_v1',
     PROFILE: 'thermohelper_profile_v2',
+    ACCOUNT: 'thermohelper_account_v3',
     TEAMS_CACHE: 'thermohelper_teams_cache_v2',
     ROOMS: 'thermohelper_recent_rooms_v1',
     ENTRIES_V2: 'thermohelper_local_entries_v2',
     INSTALL_DISMISSED: 'thermohelper_ios_tip_dismissed_v1'
   };
+
+  function defaultUserAccount() {
+    return {
+      userKey: '',
+      username: '',
+      firstName: '',
+      lastName: '',
+      email: '',
+      matriculationNumber: '',
+      avatarBase64: '',
+      passwordHash: '',
+      passwordSalt: '',
+      role: 'user',
+      teamName: '',
+      teamKey: '',
+      totalScore: 0,
+      totalCorrect: 0,
+      totalQuestions: 0,
+      gamesPlayed: 0,
+      teamScore: 0,
+      teamCorrect: 0,
+      teamQuestions: 0,
+      teamGamesPlayed: 0,
+      createdAt: 0,
+      updatedAt: 0,
+      resetCodeHash: '',
+      resetCodeExpiresAt: 0,
+      resetRequestedAt: 0
+    };
+  }
 
   function defaultProgress() {
     return {
@@ -1124,6 +1841,55 @@
 
     profileFullName(profile) {
       return profile ? ChallengeEngine.buildFullName(profile.firstName, profile.lastName) : '';
+    },
+
+    defaultUserAccount() {
+      return defaultUserAccount();
+    },
+
+    loadUserAccount() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.ACCOUNT);
+        if (!raw) return defaultUserAccount();
+        const parsed = JSON.parse(raw);
+        return { ...defaultUserAccount(), ...parsed };
+      } catch (_) {
+        return defaultUserAccount();
+      }
+    },
+
+    saveUserAccount(account) {
+      const clean = { ...defaultUserAccount(), ...(account || {}) };
+      try { localStorage.setItem(STORAGE_KEYS.ACCOUNT, JSON.stringify(clean)); } catch (_) {}
+      return clean;
+    },
+
+    clearUserAccount() {
+      try { localStorage.removeItem(STORAGE_KEYS.ACCOUNT); } catch (_) {}
+      return defaultUserAccount();
+    },
+
+    isAccountRegistered(account) {
+      return !!account &&
+        String(account.userKey || '').trim().length > 0 &&
+        ChallengeEngine.isValidFullName(account.firstName, account.lastName) &&
+        String(account.passwordHash || '').trim().length > 0;
+    },
+
+    accountHasTeam(account) {
+      return !!account &&
+        ChallengeEngine.normalizeTeamName(account.teamName).length > 0 &&
+        ChallengeEngine.isValidTeamKey(account.teamKey);
+    },
+
+    accountIsSuperAdmin(account) {
+      return !!account &&
+        (account.role === 'superadmin' || ChallengeEngine.isSuperUser(account.userKey));
+    },
+
+    accountFullName(account) {
+      if (!account) return '';
+      return ChallengeEngine.buildFullName(account.firstName, account.lastName) || account.username || '';
     },
 
     saveVerifiedTeam(team) {

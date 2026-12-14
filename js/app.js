@@ -26,12 +26,13 @@
   let DATA = null;
   let SERVER_URL = HighscoreServerClient.DEFAULT_BASE_URL;
 
-  const initialProfile = ProgressStore.loadHighscoreProfile();
+  const initialAccount = ProgressStore.loadUserAccount();
 
   const state = {
     progress: ProgressStore.loadProgress(),
-    profile: initialProfile,
+    account: initialAccount,
     registeredTeams: [],
+    showSuperAdmin: false,
     isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
     swReady: false,
 
@@ -43,17 +44,43 @@
     passAndPlay: null,
     challengeResult: null,
 
-    // Auth / Team form state
+    // Account Auth / Edit / Reset UI state
     authUi: {
-      editing: !ProgressStore.isProfileRegistered(initialProfile),
-      firstName: initialProfile.firstName || '',
-      lastName: initialProfile.lastName || '',
-      teamMode: ProgressStore.profileHasTeam(initialProfile) ? 'JOIN' : 'NONE',
-      teamName: initialProfile.teamName || '',
-      teamKey: initialProfile.teamKey || '',
+      mode: 'LOGIN', // LOGIN | REGISTER | FORGOT
+      editingProfile: false,
+      loginInput: initialAccount.username || '',
+      loginPassword: '',
+      firstName: initialAccount.firstName || '',
+      lastName: initialAccount.lastName || '',
+      email: initialAccount.email || '',
+      matriculationNumber: initialAccount.matriculationNumber || '',
+      password: '',
+      avatarBase64: initialAccount.avatarBase64 || '',
+      teamMode: ProgressStore.accountHasTeam(initialAccount) ? 'JOIN' : 'NONE',
+      teamName: initialAccount.teamName || '',
+      teamKey: initialAccount.teamKey || '',
+      resetLoginInput: '',
+      resetEmail: '',
+      resetCode: '',
+      resetNewPassword: '',
+      resetStep: 'REQUEST', // REQUEST | CODE
       busy: false,
       error: null,
+      info: null,
       loadedTeams: false
+    },
+
+    // Super-User Admin Console state (Frank.Rueckert)
+    adminUi: {
+      users: [],
+      loading: false,
+      search: '',
+      webhookUrl: '',
+      webhookSavedMsg: '',
+      scoreInputs: {},
+      passInputs: {},
+      generatedCodes: {},
+      error: null
     },
 
     // Challenge tab state
@@ -62,8 +89,14 @@
     selectedTopic: 'ALL',
     selectedQuestionCount: 9,
     expandedTeamKey: null,
-    localPlayers: [ProgressStore.profileFullName(initialProfile) || 'Spieler 1', 'Spieler 2'],
-    teamBoard: { entries: [], status: 'IDLE', message: null },
+    localPlayers: [ProgressStore.accountFullName(initialAccount) || 'Spieler 1', 'Spieler 2'],
+    allUsers: [],
+    allUsersStatus: 'IDLE',
+    duelSearch: '',
+    selectedOpponentKey: '',
+    useManualOpponent: false,
+    manualOpponentName: '',
+    teamBoard: { entries: [], standings: [], status: 'IDLE', message: null },
     globalBoard: { entries: [], status: 'IDLE', message: null },
     roomBoard: { entries: [], status: 'IDLE', message: null },
 
@@ -72,18 +105,93 @@
     atlasSearch: ''
   };
 
-  function syncAuthUiFromProfile(editingOverride = null, teamModeOverride = null) {
-    const p = state.profile;
-    const isReg = ProgressStore.isProfileRegistered(p);
-    const hasTeam = ProgressStore.profileHasTeam(p);
-    state.authUi.firstName = p.firstName || '';
-    state.authUi.lastName = p.lastName || '';
-    state.authUi.teamName = p.teamName || '';
-    state.authUi.teamKey = p.teamKey || '';
+  function syncAuthUiFromAccount(editingOverride = null, teamModeOverride = null) {
+    const acc = state.account;
+    const isReg = ProgressStore.isAccountRegistered(acc);
+    const hasTeam = ProgressStore.accountHasTeam(acc);
+    state.authUi.firstName = acc.firstName || '';
+    state.authUi.lastName = acc.lastName || '';
+    state.authUi.email = acc.email || '';
+    state.authUi.matriculationNumber = acc.matriculationNumber || '';
+    state.authUi.avatarBase64 = acc.avatarBase64 || '';
+    state.authUi.teamName = acc.teamName || '';
+    state.authUi.teamKey = acc.teamKey || '';
     state.authUi.teamMode = teamModeOverride || (hasTeam ? 'JOIN' : 'NONE');
-    state.authUi.editing = editingOverride !== null ? editingOverride : !isReg;
+    if (editingOverride !== null) state.authUi.editingProfile = editingOverride;
+    if (!isReg) state.authUi.editingProfile = false;
     state.authUi.error = null;
+    state.authUi.info = null;
     state.authUi.busy = false;
+  }
+
+  function setSavedAccount(nextAccount) {
+    state.account = ProgressStore.saveUserAccount(nextAccount);
+    const fullName = ProgressStore.accountFullName(state.account);
+    if (fullName && state.localPlayers && state.localPlayers.length > 0 && state.localPlayers[0] === 'Spieler 1') {
+      state.localPlayers[0] = fullName;
+    }
+    syncAuthUiFromAccount(false);
+  }
+
+  function renderAvatarHtml(name, avatarBase64, sizeClass = 'user-avatar-sm') {
+    const cleanB64 = String(avatarBase64 || '').trim();
+    if (cleanB64.startsWith('data:image')) {
+      return `<div class="user-avatar ${sizeClass}"><img src="${cleanB64}" alt=""></div>`;
+    }
+    const parts = String(name || '').trim().split(/[\s.]+/).filter(Boolean);
+    const initials = parts.length >= 2
+      ? (parts[0][0] + parts[1][0]).toUpperCase()
+      : (parts[0] ? parts[0].slice(0, 2).toUpperCase() : '?');
+    return `<div class="user-avatar ${sizeClass}">${escapeHtml(initials)}</div>`;
+  }
+
+  function compressAvatarFile(file) {
+    return new Promise((resolve, reject) => {
+      if (!file) { reject(new Error('Keine Datei')); return; }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Datei konnte nicht gelesen werden'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('Ungültiges Bildformat'));
+        img.onload = () => {
+          const size = 128;
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          const minSide = Math.min(img.width, img.height);
+          const sx = Math.max(0, Math.floor((img.width - minSide) / 2));
+          const sy = Math.max(0, Math.floor((img.height - minSide) / 2));
+          ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+          resolve(canvas.toDataURL('image/jpeg', 0.72));
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function loadAdminData(silent = false) {
+    state.adminUi.loading = true;
+    state.adminUi.error = null;
+    if (!silent) render();
+    const [usersRes, webhook] = await Promise.all([
+      HighscoreServerClient.fetchAllUsers(SERVER_URL),
+      HighscoreServerClient.fetchResetWebhookUrl(SERVER_URL)
+    ]);
+    state.adminUi.loading = false;
+    state.adminUi.webhookUrl = webhook || '';
+    if (usersRes.status === 'ONLINE') {
+      state.adminUi.users = usersRes.users.slice().sort((a, b) => {
+        const aPending = (a.resetRequestedAt > 0 && a.resetCodeExpiresAt > Date.now()) ? 1 : 0;
+        const bPending = (b.resetRequestedAt > 0 && b.resetCodeExpiresAt > Date.now()) ? 1 : 0;
+        if (bPending !== aPending) return bPending - aPending;
+        return (b.totalScore || 0) - (a.totalScore || 0);
+      });
+    } else {
+      state.adminUi.error = 'Nutzer konnten nicht vom Server geladen werden.';
+    }
+    render();
   }
 
   async function loadRegisteredTeams(force = false) {
@@ -187,13 +295,46 @@
   }
 
   // --- Server Loaders ---
+  function sortUsersList(users) {
+    return (users || []).slice().sort((a, b) => {
+      if ((b.totalScore || 0) !== (a.totalScore || 0)) return (b.totalScore || 0) - (a.totalScore || 0);
+      return ProgressStore.accountFullName(a).toLowerCase().localeCompare(ProgressStore.accountFullName(b).toLowerCase());
+    });
+  }
+
+  async function loadAllUsersForDuel(silent = false) {
+    state.allUsersStatus = 'LOADING';
+    if (!silent) render();
+    const usersRes = await HighscoreServerClient.fetchAllUsers(SERVER_URL);
+    if (usersRes.status === 'ONLINE') {
+      state.allUsers = sortUsersList(usersRes.users);
+    }
+    state.allUsersStatus = usersRes.status;
+    render();
+  }
+
   async function loadTeamChallengeBoard(silent = false) {
     state.teamBoard.status = 'LOADING';
     if (!silent) render();
+    const usersRes = await HighscoreServerClient.fetchAllUsers(SERVER_URL);
+    if (usersRes.status === 'ONLINE') {
+      state.allUsers = sortUsersList(usersRes.users);
+      state.allUsersStatus = 'ONLINE';
+      state.teamBoard = {
+        entries: ChallengeEngine.buildLeaderboardFromUsers(usersRes.users),
+        standings: ChallengeEngine.buildTeamStandingsFromUsers(usersRes.users),
+        status: 'ONLINE',
+        message: null
+      };
+      render();
+      return;
+    }
     const local = ProgressStore.loadRawLocalEntriesForRoom('GLOBAL');
     const remote = await HighscoreServerClient.fetchTeamChallengeEntries(SERVER_URL);
+    const combined = ChallengeEngine.deduplicateRawEntries([...remote.entries, ...local]);
     state.teamBoard = {
-      entries: ChallengeEngine.deduplicateRawEntries([...remote.entries, ...local]),
+      entries: combined,
+      standings: ChallengeEngine.aggregateTeamStandings(combined),
       status: remote.status,
       message: remote.message
     };
@@ -203,6 +344,18 @@
   async function loadGlobalLeaderboard(silent = false) {
     state.globalBoard.status = 'LOADING';
     if (!silent) render();
+    const usersRes = await HighscoreServerClient.fetchAllUsers(SERVER_URL);
+    if (usersRes.status === 'ONLINE') {
+      state.allUsers = sortUsersList(usersRes.users);
+      state.allUsersStatus = 'ONLINE';
+      state.globalBoard = {
+        entries: ChallengeEngine.buildLeaderboardFromUsers(usersRes.users),
+        status: 'ONLINE',
+        message: null
+      };
+      render();
+      return;
+    }
     const local = ProgressStore.loadRawLocalEntriesForRoom('GLOBAL');
     const remote = await HighscoreServerClient.fetchGlobalLeaderboard(SERVER_URL);
     const merged = ChallengeEngine.deduplicateRawEntries([...remote.entries, ...local]);
@@ -299,12 +452,12 @@
   }
 
   function startOpenTeamChallenge() {
-    if (!ProgressStore.isProfileRegistered(state.profile) || !ProgressStore.profileHasTeam(state.profile)) {
-      showToast('Bitte zuerst mit Vor- & Nachnamen anmelden und einem Team mit Team-Schlüssel beitreten.');
+    if (!ProgressStore.isAccountRegistered(state.account) || !ProgressStore.accountHasTeam(state.account)) {
+      showToast('Bitte zuerst mit deinem Account anmelden und einem Team mit Team-Schlüssel beitreten.');
       return;
     }
-    const cleanPlayer = ProgressStore.profileFullName(state.profile);
-    const cleanTeam = ChallengeEngine.normalizeTeamName(state.profile.teamName);
+    const cleanPlayer = ProgressStore.accountFullName(state.account);
+    const cleanTeam = ChallengeEngine.normalizeTeamName(state.account.teamName);
 
     const qs = ChallengeEngine.selectChallengeQuestions(
       DATA.questions,
@@ -322,6 +475,8 @@
         isOpenTeamChallenge: true,
         playerName: cleanPlayer,
         teamName: cleanTeam,
+        userKey: state.account.userKey || '',
+        avatarBase64: state.account.avatarBase64 || '',
         topicFilter: state.selectedTopic,
         startedAtMillis: Date.now()
       }
@@ -329,13 +484,13 @@
   }
 
   function startOnlineRoomChallenge() {
-    if (!ProgressStore.isProfileRegistered(state.profile)) {
-      showToast('Bitte zuerst mit Vor- & Nachnamen anmelden.');
+    if (!ProgressStore.isAccountRegistered(state.account)) {
+      showToast('Bitte zuerst mit deinem Account anmelden.');
       return;
     }
-    const cleanPlayer = ProgressStore.profileFullName(state.profile);
-    const cleanTeam = ProgressStore.profileHasTeam(state.profile)
-      ? ChallengeEngine.normalizeTeamName(state.profile.teamName)
+    const cleanPlayer = ProgressStore.accountFullName(state.account);
+    const cleanTeam = ProgressStore.accountHasTeam(state.account)
+      ? ChallengeEngine.normalizeTeamName(state.account.teamName)
       : '';
     const cleanCode = ChallengeEngine.normalizeRoomCode(state.roomCodeInput) || ChallengeEngine.generateRoomCode();
     state.roomCodeInput = cleanCode;
@@ -352,6 +507,8 @@
         isOpenTeamChallenge: false,
         playerName: cleanPlayer,
         teamName: cleanTeam,
+        userKey: state.account.userKey || '',
+        avatarBase64: state.account.avatarBase64 || '',
         topicFilter: state.selectedTopic,
         startedAtMillis: Date.now()
       }
@@ -359,11 +516,22 @@
   }
 
   function startPassAndPlay() {
-    const cleanPlayers = state.localPlayers.map((raw, i) => ChallengeEngine.normalizePlayerName(raw) || `Spieler ${i + 1}`);
+    const myName = ProgressStore.accountFullName(state.account) || 'Spieler 1 (Du)';
+    const myAvatar = state.account.avatarBase64 || '';
+    const oppUser = state.allUsers.find((u) => u.userKey === state.selectedOpponentKey);
+    const opponentName = state.useManualOpponent
+      ? ChallengeEngine.normalizePlayerName(state.manualOpponentName)
+      : (oppUser ? ProgressStore.accountFullName(oppUser) : '');
+    const opponentAvatar = state.useManualOpponent ? '' : ((oppUser && oppUser.avatarBase64) || '');
+    if (!opponentName) {
+      showToast('Bitte zuerst einen Gegner aus der Liste auswählen (oder Gast-Name eingeben).');
+      return;
+    }
     const seedCode = ChallengeEngine.generateRoomCode();
     const qs = ChallengeEngine.selectChallengeQuestions(DATA.questions, seedCode, state.selectedTopic, state.selectedQuestionCount);
     state.passAndPlay = {
-      players: cleanPlayers,
+      players: [myName, opponentName],
+      playerAvatars: [myAvatar, opponentAvatar],
       topicFilter: state.selectedTopic,
       questions: qs,
       currentPlayerIndex: 0,
@@ -421,6 +589,7 @@
     if (qz.isPassAndPlay && state.passAndPlay) {
       const pnp = state.passAndPlay;
       const activeName = pnp.players[pnp.currentPlayerIndex];
+      const activeAvatar = (pnp.playerAvatars && pnp.playerAvatars[pnp.currentPlayerIndex]) || '';
       const correct = qz.attempts.filter((a) => a.isCorrect).length;
       const total = qz.questions.length;
       const grade = GamificationEngine.calculateUniversityGrade(correct, total);
@@ -438,8 +607,20 @@
         teamName: '',
         entryId: ChallengeEngine.generateEntryId(),
         gamesPlayed: 1,
-        gameMode: 'PASS_AND_PLAY'
+        gameMode: 'PASS_AND_PLAY',
+        userKey: (pnp.currentPlayerIndex === 0 && ProgressStore.isAccountRegistered(state.account)) ? state.account.userKey : '',
+        avatarBase64: activeAvatar
       });
+
+      if (pnp.currentPlayerIndex === 0 && ProgressStore.isAccountRegistered(state.account) && score > 0) {
+        HighscoreServerClient.creditUserScore(state.account.userKey, score, correct, total, SERVER_URL).then((res) => {
+          if (res.status === 'ONLINE' && res.account) {
+            setSavedAccount(res.account);
+            render();
+          }
+        }).catch(() => {});
+      }
+
       state.quiz = null;
 
       if (pnp.currentPlayerIndex + 1 < pnp.players.length) {
@@ -450,7 +631,7 @@
         const tf = ChallengeEngine.TOPIC_FILTERS.find((t) => t.id === pnp.topicFilter) || ChallengeEngine.TOPIC_FILTERS[0];
         state.passAndPlay = null;
         state.challengeResult = {
-          title: `Lernteam-Duell (${tf.shortLabel})`,
+          title: `1:1 Handy-Duell (${tf.shortLabel})`,
           roomCode: null,
           isOpenTeamChallenge: false,
           topicFilter: pnp.topicFilter,
@@ -509,7 +690,9 @@
         teamName: cleanTeam,
         entryId,
         gamesPlayed: 1,
-        gameMode: onlineCtx.isOpenTeamChallenge ? 'TEAM_CHALLENGE' : 'ONLINE_ROOM'
+        gameMode: onlineCtx.isOpenTeamChallenge ? 'TEAM_CHALLENGE' : 'ONLINE_ROOM',
+        userKey: onlineCtx.userKey || state.account.userKey || '',
+        avatarBase64: onlineCtx.avatarBase64 || state.account.avatarBase64 || ''
       };
       const roomEntry = { ...globalEntry, roomCode: onlineCtx.roomCode };
 
@@ -531,6 +714,7 @@
         myEntry: roomEntry,
         rankedEntries: ChallengeEngine.aggregatePlayerStandings(initialLocalRaw),
         rawTeamEntries: initialLocalRaw,
+        teamStandingsOverride: null,
         syncStatus: 'LOADING',
         syncMessage: null,
         expandedTeamKey: null
@@ -538,11 +722,31 @@
       window.scrollTo(0, 0);
       render();
 
-      // Sync to shared Firebase RTDB v2!
+      const accKey = onlineCtx.userKey || state.account.userKey;
+      const creditRes = (accKey && score > 0)
+        ? await HighscoreServerClient.creditUserScore(accKey, score, correct, total, SERVER_URL)
+        : { account: null, status: 'IDLE' };
+      if (creditRes.account && creditRes.account.userKey === state.account.userKey) {
+        setSavedAccount(creditRes.account);
+      }
+
       const globalStatus = await HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL);
       const postStatus = !onlineCtx.isOpenTeamChallenge
         ? await HighscoreServerClient.postChallengeScore(roomEntry, SERVER_URL)
         : globalStatus;
+
+      if (onlineCtx.isOpenTeamChallenge && state.challengeResult) {
+        const usersRes = await HighscoreServerClient.fetchAllUsers(SERVER_URL);
+        if (usersRes.status === 'ONLINE') {
+          state.challengeResult.rankedEntries = ChallengeEngine.buildLeaderboardFromUsers(usersRes.users);
+          state.challengeResult.teamStandingsOverride = ChallengeEngine.buildTeamStandingsFromUsers(usersRes.users);
+          state.challengeResult.syncStatus = (creditRes.status === 'ONLINE' || postStatus === 'ONLINE') ? 'ONLINE' : usersRes.status;
+          state.challengeResult.syncMessage = null;
+          render();
+          return;
+        }
+      }
+
       const remote = onlineCtx.isOpenTeamChallenge
         ? await HighscoreServerClient.fetchTeamChallengeEntries(SERVER_URL)
         : await HighscoreServerClient.fetchChallengeRoom(onlineCtx.roomCode, SERVER_URL);
@@ -561,19 +765,19 @@
     const roundScore = correct > 0
       ? ChallengeEngine.calculateChallengeScore(correct, total, qz.maxCombo)
       : 0;
-    const isReg = ProgressStore.isProfileRegistered(state.profile);
+    const isReg = ProgressStore.isAccountRegistered(state.account);
     let autoSubmitted = false;
     let syncStatus = 'IDLE';
     let entryId = '';
 
     if (correct > 0 && roundScore > 0 && isReg) {
       const gradeForBoard = uniGrade || GamificationEngine.calculateUniversityGrade(correct, total);
-      const cleanTeam = ProgressStore.profileHasTeam(state.profile)
-        ? ChallengeEngine.normalizeTeamName(state.profile.teamName)
+      const cleanTeam = ProgressStore.accountHasTeam(state.account)
+        ? ChallengeEngine.normalizeTeamName(state.account.teamName)
         : '';
       entryId = ChallengeEngine.generateEntryId();
       const globalEntry = {
-        playerName: ProgressStore.profileFullName(state.profile),
+        playerName: ProgressStore.accountFullName(state.account),
         correctCount: correct,
         totalQuestions: total,
         score: roundScore,
@@ -584,14 +788,22 @@
         teamName: cleanTeam,
         entryId,
         gamesPlayed: 1,
-        gameMode: qz.mode
+        gameMode: qz.mode,
+        userKey: state.account.userKey || '',
+        avatarBase64: state.account.avatarBase64 || ''
       };
       ProgressStore.saveLocalChallengeEntry(globalEntry);
       autoSubmitted = true;
       syncStatus = 'LOADING';
-      HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL).then((st) => {
+      Promise.all([
+        HighscoreServerClient.creditUserScore(state.account.userKey, roundScore, correct, total, SERVER_URL),
+        HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL)
+      ]).then(([creditRes, legacySt]) => {
+        if (creditRes.account) {
+          setSavedAccount(creditRes.account);
+        }
         if (state.result && state.result.entryId === entryId) {
-          state.result.syncStatus = st;
+          state.result.syncStatus = creditRes.status === 'ONLINE' ? 'ONLINE' : legacySt;
           render();
         }
       });
@@ -935,7 +1147,7 @@
             <span class="badge-pill" style="background:rgba(0,128,164,0.14);color:var(--cyan);">Teams</span>
           </div>
           <div class="action-title">Team-Challenge</div>
-          <div class="action-sub">${ProgressStore.profileHasTeam(state.profile) ? 'Team: ' + escapeHtml(state.profile.teamName) : 'Mit Team-Schlüssel beitreten'}</div>
+          <div class="action-sub">${ProgressStore.accountHasTeam(state.account) ? 'Team: ' + escapeHtml(state.account.teamName) : 'Mit Team-Schlüssel beitreten'}</div>
         </button>
 
         <button class="action-card" id="btn-highscores">
@@ -944,7 +1156,7 @@
             <span class="badge-pill" style="background:rgba(217,119,6,0.15);color:var(--amber);">Live</span>
           </div>
           <div class="action-title">Highscoreliste</div>
-          <div class="action-sub">${ProgressStore.isProfileRegistered(state.profile) ? 'Konto: ' + escapeHtml(ProgressStore.profileFullName(state.profile)) : 'Vor- & Nachname anmelden'}</div>
+          <div class="action-sub">${ProgressStore.isAccountRegistered(state.account) ? 'Login: ' + escapeHtml(state.account.username) : 'Account anmelden'}</div>
         </button>
       </section>
 
@@ -1181,115 +1393,262 @@
     `;
   }
 
+  function renderTeamSelectorFragmentHtml(effectiveMode, requireTeam) {
+    return `
+      <div class="field-label">Team-Zugehörigkeit (mit Team-Schlüssel)</div>
+      <div class="chips-scroll">
+        ${!requireTeam ? `<button class="chip ${effectiveMode === 'NONE' ? 'active' : ''}" data-auth-mode="NONE">Ohne Team / Verlassen</button>` : ''}
+        <button class="chip ${effectiveMode === 'JOIN' ? 'active' : ''}" data-auth-mode="JOIN">Team beitreten</button>
+        <button class="chip ${effectiveMode === 'CREATE' ? 'active orange' : ''}" data-auth-mode="CREATE">Neues Team gründen</button>
+      </div>
+
+      ${effectiveMode === 'JOIN' ? `
+        ${state.registeredTeams.length > 0 ? `
+          <div class="text-xs text-muted">Vorhandene Teams (Tippen zum Auswählen):</div>
+          <div class="chips-scroll">
+            ${state.registeredTeams.map((rt) => `
+              <button class="chip ${ChallengeEngine.teamSlug(state.authUi.teamName) === rt.slug ? 'active orange' : ''}" data-auth-pick-team="${escapeHtml(rt.name)}">${escapeHtml(rt.name)}</button>
+            `).join('')}
+          </div>
+        ` : ''}
+        <div class="field-group">
+          <label class="field-label" for="auth-team-name">Teamname *</label>
+          <input id="auth-team-name" class="text-input" maxlength="28" placeholder="z. B. Team Carnot" value="${escapeHtml(state.authUi.teamName)}">
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="auth-team-key">Team-Schlüssel * (z. B. WIB-4821)</label>
+          <input id="auth-team-key" class="text-input" maxlength="16" placeholder="Team-Schlüssel eingeben" value="${escapeHtml(state.authUi.teamKey)}" style="text-transform:uppercase;font-weight:700;">
+        </div>
+      ` : effectiveMode === 'CREATE' ? `
+        <div class="field-group">
+          <label class="field-label" for="auth-team-name">Neuer Teamname *</label>
+          <input id="auth-team-name" class="text-input" maxlength="28" placeholder="z. B. Team Carnot" value="${escapeHtml(state.authUi.teamName)}">
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="auth-team-key">Team-Schlüssel festlegen * (min. 4 Zeichen)</label>
+          <div class="row">
+            <input id="auth-team-key" class="text-input grow" maxlength="16" placeholder="z. B. WIB-4821" value="${escapeHtml(state.authUi.teamKey)}" style="text-transform:uppercase;font-weight:700;">
+            <button class="btn-icon" id="auth-roll-key" title="Schlüssel würfeln" style="font-size:18px;">🎲</button>
+          </div>
+        </div>
+        <div class="text-xs text-muted">Gib diesen Schlüssel an deine Teammitglieder weiter – nur damit kann man deinem Team beitreten.</div>
+      ` : ''}
+    `;
+  }
+
   function renderHighscoreAuthCardHtml(opts = {}) {
     const requireTeam = !!opts.requireTeam;
     const submitLabel = opts.submitLabel || null;
     const subtitleText = opts.subtitleText || null;
-    const isReg = ProgressStore.isProfileRegistered(state.profile);
-    const hasTeam = ProgressStore.profileHasTeam(state.profile);
-    const fullName = ProgressStore.profileFullName(state.profile);
-    const showForm = state.authUi.editing || !isReg || (requireTeam && !hasTeam);
+    const acc = state.account;
+    const isReg = ProgressStore.isAccountRegistered(acc);
+    const hasTeam = ProgressStore.accountHasTeam(acc);
+    const isSuper = ProgressStore.accountIsSuperAdmin(acc);
+    const fullName = ProgressStore.accountFullName(acc);
 
-    if (!showForm) {
+    if (isReg && !state.authUi.editingProfile && !(requireTeam && !hasTeam)) {
       return `
         <section class="card col" style="gap:10px;border-color:rgba(5,150,105,0.45);background:rgba(5,150,105,0.06);">
-          <div class="row-between">
+          <div class="row" style="align-items:center;">
+            ${renderAvatarHtml(fullName || acc.username, acc.avatarBase64, 'user-avatar-md')}
             <div class="grow">
-              <div class="text-xs fw-extra" style="color:var(--emerald);">✓ ANGEMELDET FÜR HIGHSCORELISTE</div>
-              <div style="font-size:16px;font-weight:800;">${escapeHtml(fullName)}</div>
+              <div class="row" style="gap:6px;flex-wrap:wrap;">
+                <span class="text-xs fw-extra" style="color:var(--emerald);">✓ ANGEMELDET</span>
+                ${isSuper ? '<span class="badge-super">SUPER-USER</span>' : ''}
+              </div>
+              <div style="font-size:16px;font-weight:900;">${escapeHtml(acc.username || fullName)}</div>
+              <div class="text-xs text-muted">${escapeHtml(fullName)}${acc.matriculationNumber ? ` · Matr.: ${escapeHtml(acc.matriculationNumber)}` : ''}</div>
+              ${acc.email ? `<div class="text-xs text-muted">${escapeHtml(acc.email)}</div>` : ''}
             </div>
-            <button class="btn-icon" id="auth-edit" title="Bearbeiten">✏️</button>
+            <button class="btn-icon" id="auth-edit" title="Profil bearbeiten">✏️</button>
           </div>
-          ${hasTeam ? `
-            <div class="callout callout-orange" style="padding:9px 11px;gap:2px;">
-              <div class="fw-bold text-sm">🛡️ Team: ${escapeHtml(state.profile.teamName)}</div>
-              <div class="text-xs text-muted">Team-Schlüssel: <b>${escapeHtml(state.profile.teamKey)}</b></div>
+
+          <div class="row" style="gap:8px;">
+            <div class="callout callout-cyan grow" style="padding:8px 10px;gap:2px;">
+              <div class="text-xs text-muted">Gesamt-Highscore</div>
+              <div style="font-size:18px;font-weight:900;color:var(--primary);">${acc.totalScore || 0} Pkt.</div>
+              <div class="text-xs text-muted">${acc.gamesPlayed || 0} Spiele · ${acc.totalCorrect || 0}/${acc.totalQuestions || 0}</div>
             </div>
-          ` : `
-            <div class="text-xs text-muted">Einzelspieler (ohne Team) – Punkte zählen persönlich für dich.</div>
-          `}
+            ${hasTeam ? `
+              <div class="callout callout-orange grow" style="padding:8px 10px;gap:2px;">
+                <div class="text-xs text-muted">🛡️ ${escapeHtml(acc.teamName)}</div>
+                <div style="font-size:18px;font-weight:900;color:var(--orange);">${acc.teamScore || 0} Pkt.</div>
+                <div class="text-xs text-muted">Schlüssel: <b>${escapeHtml(acc.teamKey)}</b></div>
+              </div>
+            ` : ''}
+          </div>
+
           <div class="chapter-actions">
-            <button class="btn btn-outline" id="auth-join-team-btn">${hasTeam ? '👥 Team ändern' : '👥 Team beitreten'}</button>
-            <button class="btn btn-outline-danger" id="auth-logout">Abmelden</button>
+            <button class="btn btn-outline" id="auth-join-team-btn">${hasTeam ? '👥 Team wechseln' : '👥 Wunsch-Team beitreten (Code)'}</button>
+            ${hasTeam ? `<button class="btn btn-outline-danger" id="auth-leave-team">🚪 Team verlassen</button>` : `<button class="btn btn-outline-danger" id="auth-reset-score">↺ Punkte = 0</button>`}
+          </div>
+
+          <div class="chapter-actions">
+            ${hasTeam ? `<button class="btn btn-outline-danger" id="auth-reset-score">↺ Punkte = 0</button>` : ''}
+            ${isSuper ? `<button class="btn btn-orange" id="auth-open-admin">🛡️ Super-User Verwaltung</button>` : ''}
+            <button class="btn btn-outline ${(!hasTeam && !isSuper) ? 'btn-full' : ''}" id="auth-logout">Abmelden</button>
           </div>
         </section>
       `;
     }
 
-    const effectiveMode = (requireTeam && state.authUi.teamMode === 'NONE') ? 'JOIN' : state.authUi.teamMode;
-    const btnText = submitLabel || (
-      effectiveMode === 'CREATE'
-        ? 'Team gründen & anmelden'
-        : effectiveMode === 'JOIN'
-          ? 'Anmelden & Team beitreten'
-          : 'Anmelden & speichern'
-    );
+    if (isReg) {
+      const effectiveMode = (requireTeam && state.authUi.teamMode === 'NONE') ? 'JOIN' : state.authUi.teamMode;
+      return `
+        <section class="card col" style="gap:10px;">
+          <div class="row-between">
+            <div class="fw-extra" style="font-size:15px;">✏️ Account bearbeiten · ${escapeHtml(acc.username)}</div>
+            <button class="btn-icon" id="auth-cancel" aria-label="Schließen">✕</button>
+          </div>
+
+          <div class="avatar-picker-row">
+            ${renderAvatarHtml(fullName || acc.username, state.authUi.avatarBase64, 'user-avatar-md')}
+            <div class="grow col" style="gap:4px;">
+              <div class="fw-bold text-sm">Profilbild (optional)</div>
+              <div class="row" style="flex-wrap:wrap;">
+                <label class="chip" for="auth-avatar-file" style="cursor:pointer;">📷 Bild wählen</label>
+                <input type="file" id="auth-avatar-file" accept="image/*" class="hidden">
+                ${state.authUi.avatarBase64 ? `<button class="chip" id="auth-avatar-remove">Entfernen</button>` : ''}
+              </div>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="auth-email">E-Mail (für Passwort-Reset) *</label>
+            <input id="auth-email" type="email" class="text-input" maxlength="80" placeholder="vorname.nachname@htwsaar.de" value="${escapeHtml(state.authUi.email)}">
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="auth-matrikel">Matrikelnummer *</label>
+            <input id="auth-matrikel" class="text-input" maxlength="20" placeholder="z. B. 3812345" value="${escapeHtml(state.authUi.matriculationNumber)}">
+          </div>
+
+          ${renderTeamSelectorFragmentHtml(effectiveMode, requireTeam)}
+
+          ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
+
+          <div class="row">
+            ${(!requireTeam || hasTeam) ? `<button class="btn btn-outline" id="auth-cancel-btn">Abbrechen</button>` : ''}
+            <button class="btn btn-orange grow" id="auth-save-profile" data-require-team="${requireTeam ? '1' : '0'}" ${state.authUi.busy ? 'disabled' : ''}>
+              ${state.authUi.busy ? '⟳ Speichere…' : 'Änderungen speichern'}
+            </button>
+          </div>
+        </section>
+      `;
+    }
+
+    const mode = state.authUi.mode || 'LOGIN';
+    const previewUsername = ChallengeEngine.buildUsername(state.authUi.firstName, state.authUi.lastName);
+    const previewSuper = previewUsername && ChallengeEngine.isSuperUser(previewUsername);
+    const effectiveTeamMode = (requireTeam && state.authUi.teamMode === 'NONE') ? 'JOIN' : state.authUi.teamMode;
 
     return `
       <section class="card col" style="gap:10px;">
-        <div class="fw-extra" style="font-size:15px;">👤 Anmeldung (Vor- & Nachname Pflicht)</div>
+        <div class="fw-extra" style="font-size:15px;">👤 ThermoHelper Account (Vorname.Nachname)</div>
         <div class="text-sm text-muted">
-          ${escapeHtml(subtitleText || 'Melde dich mit Vor- und Nachnamen an, damit deine Punkte über alle Spiele hinweg für dich und optional für dein Team gesammelt werden.')}
+          ${escapeHtml(subtitleText || 'Melde dich mit deinem Account (Vorname.Nachname & Passwort) an oder registriere dich neu – deine Punkte bleiben dauerhaft unter deinem Account gespeichert.')}
         </div>
 
-        <div class="name-grid">
+        <div class="auth-mode-tabs">
+          <button class="auth-mode-tab ${mode === 'LOGIN' ? 'active' : ''}" data-auth-screen="LOGIN">Anmelden</button>
+          <button class="auth-mode-tab ${mode === 'REGISTER' ? 'active' : ''}" data-auth-screen="REGISTER">Registrieren</button>
+          <button class="auth-mode-tab ${mode === 'FORGOT' ? 'active' : ''}" data-auth-screen="FORGOT">Passwort?</button>
+        </div>
+
+        ${mode === 'LOGIN' ? `
           <div class="field-group">
-            <label class="field-label" for="auth-first">Vorname *</label>
-            <input id="auth-first" class="text-input" maxlength="24" placeholder="Vorname" value="${escapeHtml(state.authUi.firstName)}">
+            <label class="field-label" for="auth-login-input">Benutzername (Vorname.Nachname) oder E-Mail *</label>
+            <input id="auth-login-input" class="text-input" maxlength="80" placeholder="z. B. Anna.Mueller oder E-Mail" value="${escapeHtml(state.authUi.loginInput)}">
           </div>
           <div class="field-group">
-            <label class="field-label" for="auth-last">Nachname *</label>
-            <input id="auth-last" class="text-input" maxlength="24" placeholder="Nachname" value="${escapeHtml(state.authUi.lastName)}">
+            <label class="field-label" for="auth-login-pass">Passwort *</label>
+            <input id="auth-login-pass" type="password" class="text-input" maxlength="64" placeholder="Passwort" value="${escapeHtml(state.authUi.loginPassword)}">
           </div>
-        </div>
-
-        <div class="field-label">Team-Zugehörigkeit (mit Team-Schlüssel)</div>
-        <div class="chips-scroll">
-          ${!requireTeam ? `<button class="chip ${effectiveMode === 'NONE' ? 'active' : ''}" data-auth-mode="NONE">Ohne Team</button>` : ''}
-          <button class="chip ${effectiveMode === 'JOIN' ? 'active' : ''}" data-auth-mode="JOIN">Team beitreten</button>
-          <button class="chip ${effectiveMode === 'CREATE' ? 'active orange' : ''}" data-auth-mode="CREATE">Neues Team gründen</button>
-        </div>
-
-        ${effectiveMode === 'JOIN' ? `
-          ${state.registeredTeams.length > 0 ? `
-            <div class="text-xs text-muted">Vorhandene Teams (Tippen zum Auswählen):</div>
-            <div class="chips-scroll">
-              ${state.registeredTeams.map((rt) => `
-                <button class="chip ${ChallengeEngine.teamSlug(state.authUi.teamName) === rt.slug ? 'active orange' : ''}" data-auth-pick-team="${escapeHtml(rt.name)}">${escapeHtml(rt.name)}</button>
-              `).join('')}
+          ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
+          ${state.authUi.info ? `<div class="callout callout-cyan text-sm">${escapeHtml(state.authUi.info)}</div>` : ''}
+          <button class="btn btn-orange btn-full" id="auth-login-submit" ${state.authUi.busy ? 'disabled' : ''}>
+            ${state.authUi.busy ? '⟳ Melde an…' : (submitLabel || 'Anmelden')}
+          </button>
+          <div class="text-xs text-muted">Neu hier oder Passwort vergessen? Tippe oben auf „Registrieren“ oder „Passwort?“.</div>
+        ` : mode === 'REGISTER' ? `
+          <div class="name-grid">
+            <div class="field-group">
+              <label class="field-label" for="auth-first">Vorname *</label>
+              <input id="auth-first" class="text-input" maxlength="24" placeholder="Vorname" value="${escapeHtml(state.authUi.firstName)}">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="auth-last">Nachname *</label>
+              <input id="auth-last" class="text-input" maxlength="24" placeholder="Nachname" value="${escapeHtml(state.authUi.lastName)}">
+            </div>
+          </div>
+          ${previewUsername ? `
+            <div class="callout ${previewSuper ? 'callout-orange' : 'callout-cyan'}" style="padding:7px 10px;">
+              <div class="text-xs fw-bold">Dein Login: <b>${escapeHtml(previewUsername)}</b>${previewSuper ? ' · 🛡️ Super-User (Admin-Konsole aktiv)' : ''}</div>
             </div>
           ` : ''}
           <div class="field-group">
-            <label class="field-label" for="auth-team-name">Teamname *</label>
-            <input id="auth-team-name" class="text-input" maxlength="28" placeholder="z. B. Team Carnot" value="${escapeHtml(state.authUi.teamName)}">
+            <label class="field-label" for="auth-email">E-Mail (für Passwort-Reset) *</label>
+            <input id="auth-email" type="email" class="text-input" maxlength="80" placeholder="vorname.nachname@htwsaar.de" value="${escapeHtml(state.authUi.email)}">
           </div>
           <div class="field-group">
-            <label class="field-label" for="auth-team-key">Team-Schlüssel * (z. B. WIB-4821)</label>
-            <input id="auth-team-key" class="text-input" maxlength="16" placeholder="Team-Schlüssel eingeben" value="${escapeHtml(state.authUi.teamKey)}" style="text-transform:uppercase;font-weight:700;">
-          </div>
-        ` : effectiveMode === 'CREATE' ? `
-          <div class="field-group">
-            <label class="field-label" for="auth-team-name">Neuer Teamname *</label>
-            <input id="auth-team-name" class="text-input" maxlength="28" placeholder="z. B. Team Carnot" value="${escapeHtml(state.authUi.teamName)}">
+            <label class="field-label" for="auth-matrikel">Matrikelnummer *</label>
+            <input id="auth-matrikel" class="text-input" maxlength="20" placeholder="z. B. 3812345 (Dozent: z. B. DOZENT)" value="${escapeHtml(state.authUi.matriculationNumber)}">
           </div>
           <div class="field-group">
-            <label class="field-label" for="auth-team-key">Team-Schlüssel festlegen * (min. 4 Zeichen)</label>
-            <div class="row">
-              <input id="auth-team-key" class="text-input grow" maxlength="16" placeholder="z. B. WIB-4821" value="${escapeHtml(state.authUi.teamKey)}" style="text-transform:uppercase;font-weight:700;">
-              <button class="btn-icon" id="auth-roll-key" title="Schlüssel würfeln" style="font-size:18px;">🎲</button>
+            <label class="field-label" for="auth-reg-pass">Passwort festlegen * (min. 6 Zeichen)</label>
+            <input id="auth-reg-pass" type="password" class="text-input" maxlength="64" placeholder="Sicheres Passwort" value="${escapeHtml(state.authUi.password)}">
+          </div>
+
+          <div class="avatar-picker-row">
+            ${renderAvatarHtml(previewUsername || 'TH', state.authUi.avatarBase64, 'user-avatar-sm')}
+            <div class="grow row" style="justify-content:space-between;">
+              <span class="text-xs text-muted">Profilbild (optional)</span>
+              <div class="row">
+                <label class="chip" for="auth-avatar-file" style="cursor:pointer;">📷 Wählen</label>
+                <input type="file" id="auth-avatar-file" accept="image/*" class="hidden">
+                ${state.authUi.avatarBase64 ? `<button class="chip" id="auth-avatar-remove">✕</button>` : ''}
+              </div>
             </div>
           </div>
-          <div class="text-xs text-muted">Gib diesen Schlüssel an deine Teammitglieder weiter – nur damit kann man deinem Team beitreten.</div>
-        ` : ''}
 
-        ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
+          ${renderTeamSelectorFragmentHtml(effectiveTeamMode, requireTeam)}
 
-        <div class="row">
-          ${(isReg && (!requireTeam || hasTeam)) ? `<button class="btn btn-outline" id="auth-cancel">Abbrechen</button>` : ''}
-          <button class="btn btn-orange grow" id="auth-submit" data-require-team="${requireTeam ? '1' : '0'}" ${state.authUi.busy ? 'disabled' : ''}>
-            ${state.authUi.busy ? '⟳ Prüfe…' : escapeHtml(btnText)}
+          ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
+          <button class="btn btn-orange btn-full" id="auth-register-submit" data-require-team="${requireTeam ? '1' : '0'}" ${state.authUi.busy ? 'disabled' : ''}>
+            ${state.authUi.busy ? '⟳ Erstelle Account…' : (submitLabel || 'Account erstellen & anmelden')}
           </button>
-        </div>
+        ` : `
+          <div class="field-group">
+            <label class="field-label" for="auth-reset-login">Benutzername (Vorname.Nachname) oder E-Mail *</label>
+            <input id="auth-reset-login" class="text-input" maxlength="80" placeholder="z. B. Anna.Mueller" value="${escapeHtml(state.authUi.resetLoginInput)}">
+          </div>
+          ${state.authUi.resetStep === 'REQUEST' ? `
+            <div class="field-group">
+              <label class="field-label" for="auth-reset-email">Hinterlegte E-Mail-Adresse *</label>
+              <input id="auth-reset-email" type="email" class="text-input" maxlength="80" placeholder="vorname.nachname@htwsaar.de" value="${escapeHtml(state.authUi.resetEmail)}">
+            </div>
+            ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
+            ${state.authUi.info ? `<div class="callout callout-cyan text-sm">${escapeHtml(state.authUi.info)}</div>` : ''}
+            <button class="btn btn-primary btn-full" id="auth-reset-request" ${state.authUi.busy ? 'disabled' : ''}>
+              ${state.authUi.busy ? '⟳ Sende Code…' : '6-stelligen Reset-Code per E-Mail anfordern'}
+            </button>
+            <button class="btn btn-outline btn-full" id="auth-reset-have-code">Ich habe bereits einen Reset-Code →</button>
+          ` : `
+            <div class="field-group">
+              <label class="field-label" for="auth-reset-code">6-stelliger Reset-Code *</label>
+              <input id="auth-reset-code" class="text-input" maxlength="6" placeholder="123456" value="${escapeHtml(state.authUi.resetCode)}">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="auth-reset-newpass">Neues Passwort * (min. 6 Zeichen)</label>
+              <input id="auth-reset-newpass" type="password" class="text-input" maxlength="64" placeholder="Neues Passwort" value="${escapeHtml(state.authUi.resetNewPassword)}">
+            </div>
+            ${state.authUi.error ? `<div class="field-error">${escapeHtml(state.authUi.error)}</div>` : ''}
+            ${state.authUi.info ? `<div class="callout callout-cyan text-sm">${escapeHtml(state.authUi.info)}</div>` : ''}
+            <button class="btn btn-orange btn-full" id="auth-reset-complete" ${state.authUi.busy ? 'disabled' : ''}>
+              ${state.authUi.busy ? '⟳ Setze zurück…' : 'Passwort ändern & anmelden'}
+            </button>
+            <button class="btn btn-outline btn-full" id="auth-reset-back-req">← Neuen Code anfordern</button>
+          `}
+        `}
       </section>
     `;
   }
@@ -1299,8 +1658,8 @@
     const r = state.result;
     const acc = r.totalQuestions > 0 ? Math.round((r.correctAnswers / r.totalQuestions) * 100) : 0;
     const grade = r.universityGrade || GamificationEngine.calculateUniversityGrade(r.correctAnswers, r.totalQuestions);
-    const fullName = ProgressStore.profileFullName(state.profile);
-    const hasTeam = ProgressStore.profileHasTeam(state.profile);
+    const fullName = ProgressStore.accountFullName(state.account);
+    const hasTeam = ProgressStore.accountHasTeam(state.account);
 
     return `
       <header class="top-bar">
@@ -1340,8 +1699,8 @@
               <div class="fw-extra" style="color:var(--emerald);">✓ +${r.roundScore} Punkte auf dein Highscore-Konto gebucht!</div>
               <div class="text-sm text-muted">
                 ${hasTeam
-                  ? `Spieler: <b>${escapeHtml(fullName)}</b> · Zählt gleichzeitig für dich und die Gesamtsumme von <b>${escapeHtml(state.profile.teamName)}</b>!`
-                  : `Spieler: <b>${escapeHtml(fullName)}</b> · Alle deine Spiele werden automatisch aufsummiert.`}
+                  ? `Spieler: <b>${escapeHtml(fullName)}</b> · Zählt gleichzeitig für dich und die Gesamtsumme von <b>${escapeHtml(state.account.teamName)}</b>!`
+                  : `Spieler: <b>${escapeHtml(fullName)}</b> · Alle deine Spiele werden automatisch unter deinem Account aufsummiert.`}
               </div>
               ${r.syncStatus === 'OFFLINE_LOCAL' ? '<div class="text-xs" style="color:var(--amber);">Offline-Hinweis: Lokal gespeichert – auf diesem Gerät sofort sichtbar.</div>' : ''}
               <button class="btn btn-outline-cyan btn-full" id="res-open-lb">🏆 Highscoreliste öffnen</button>
@@ -1349,8 +1708,8 @@
           ` : `
             <div class="col" style="gap:8px;">
               <div class="callout callout-orange">
-                <div class="callout-label">🏆 +${r.roundScore} Punkte sichern (Anmeldung nötig)</div>
-                <div class="text-sm">Melde dich einmalig mit Vor- und Nachnamen an, damit diese Punkte dir und optional deinem Team gutgeschrieben werden.</div>
+                <div class="callout-label">🏆 +${r.roundScore} Punkte sichern (Account nötig)</div>
+                <div class="text-sm">Melde dich mit deinem Account (Vorname.Nachname) an oder registriere dich, damit diese Punkte dauerhaft unter deinem Account gespeichert werden.</div>
               </div>
               ${renderHighscoreAuthCardHtml({
                 requireTeam: false,
@@ -1392,11 +1751,13 @@
   // --- CHALLENGE RESULT SCREEN ---
   function renderChallengeResultScreen() {
     const cr = state.challengeResult;
-    const standings = (cr.isOpenTeamChallenge || cr.rawTeamEntries.length > 0)
-      ? ChallengeEngine.aggregateTeamStandings(cr.rawTeamEntries)
-      : [];
-    const myFullName = ProgressStore.profileFullName(state.profile);
-    const myTeam = ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : '';
+    const standings = cr.teamStandingsOverride
+      ? cr.teamStandingsOverride
+      : ((cr.isOpenTeamChallenge || cr.rawTeamEntries.length > 0)
+        ? ChallengeEngine.aggregateTeamStandings(cr.rawTeamEntries)
+        : []);
+    const myFullName = ProgressStore.accountFullName(state.account);
+    const myTeam = ProgressStore.accountHasTeam(state.account) ? state.account.teamName : '';
 
     return `
       <header class="top-bar">
@@ -1480,6 +1841,7 @@
               return `
                 <div class="lb-row ${isMe ? 'highlight' : ''}">
                   <div class="lb-rank">${medals[idx] || (idx + 1)}</div>
+                  ${renderAvatarHtml(e.playerName, e.avatarBase64, 'user-avatar-sm')}
                   <div class="lb-main">
                     <div class="lb-name">${escapeHtml(e.playerName)}${e.teamName ? ` <span style="color:var(--orange);font-size:12px;">· ${escapeHtml(e.teamName)}</span>` : ''}</div>
                     <div class="lb-meta">${gamesPrefix}${e.correctCount}/${e.totalQuestions} richtig (${ChallengeEngine.entryAccuracyPercent(e)}%)</div>
@@ -1578,16 +1940,18 @@
       { id: 'TEAM_CHALLENGE', label: 'Team-Challenge' },
       { id: 'GLOBAL_BOARD', label: 'Highscoreliste' },
       { id: 'ONLINE_ROOM', label: 'Raum-Code' },
-      { id: 'PASS_AND_PLAY', label: '1-Handy-Duell' }
+      { id: 'PASS_AND_PLAY', label: '1:1 Handy-Duell' }
     ];
 
-    const isReg = ProgressStore.isProfileRegistered(state.profile);
-    const hasTeam = ProgressStore.profileHasTeam(state.profile);
-    const fullName = ProgressStore.profileFullName(state.profile);
-    const cleanTeam = hasTeam ? ChallengeEngine.normalizeTeamName(state.profile.teamName) : '';
+    const isReg = ProgressStore.isAccountRegistered(state.account);
+    const hasTeam = ProgressStore.accountHasTeam(state.account);
+    const fullName = ProgressStore.accountFullName(state.account);
+    const cleanTeam = hasTeam ? ChallengeEngine.normalizeTeamName(state.account.teamName) : '';
     const cleanCode = ChallengeEngine.normalizeRoomCode(state.roomCodeInput);
     const recentRooms = ProgressStore.loadRecentRoomCodes();
-    const teamStandings = ChallengeEngine.aggregateTeamStandings(state.teamBoard.entries);
+    const teamStandings = (state.teamBoard.standings && state.teamBoard.standings.length > 0)
+      ? state.teamBoard.standings
+      : ChallengeEngine.aggregateTeamStandings(state.teamBoard.entries);
 
     let bodyHtml = '';
 
@@ -1685,27 +2049,91 @@
         }
       `;
     } else {
+      const myName = ProgressStore.accountFullName(state.account) || 'Spieler 1 (Du)';
+      const myKey = state.account.userKey || '';
+      const otherUsers = state.allUsers.filter((u) => u.userKey !== myKey);
+      const dq = String(state.duelSearch || '').trim().toLowerCase();
+      const filteredOpponents = otherUsers.filter((u) => {
+        if (!dq) return true;
+        return `${u.username} ${u.firstName} ${u.lastName} ${u.teamName}`.toLowerCase().includes(dq);
+      });
+      const oppUser = state.allUsers.find((u) => u.userKey === state.selectedOpponentKey);
+      const opponentName = state.useManualOpponent
+        ? ChallengeEngine.normalizePlayerName(state.manualOpponentName)
+        : (oppUser ? ProgressStore.accountFullName(oppUser) : '');
+      const opponentAvatar = state.useManualOpponent ? '' : ((oppUser && oppUser.avatarBase64) || '');
+      const readyToDuel = !!opponentName;
+
       bodyHtml = `
         <section class="card col" style="gap:11px;">
-          <div class="fw-extra">📱 Lernteam-Duell auf einem Smartphone (2–6 Spieler)</div>
-          <div class="text-sm text-muted">Perfekt fürs Lernteam-Coaching oder die Vorlesungspause – komplett offline nutzbar!</div>
+          <div class="row-between">
+            <div class="fw-extra">📱 1:1 Handy-Duell (Gegner wählen)</div>
+            <button class="btn-icon" id="btn-duel-refresh" title="User-Liste aktualisieren">↻</button>
+          </div>
+          <div class="text-sm text-muted">Wähle einen registrierten User aus der Liste als Gegner und löst nacheinander auf einem Gerät exakt dieselben Aufgaben!</div>
 
-          <div class="col" style="gap:8px;">
-            ${state.localPlayers.map((pl, idx) => `
-              <div class="row">
-                <input class="text-input grow" data-pnp-player="${idx}" maxlength="36" value="${escapeHtml(pl)}" placeholder="Spieler ${idx + 1}">
-                ${state.localPlayers.length > 2 ? `<button class="btn-icon" data-pnp-remove="${idx}" style="color:var(--coral);">✕</button>` : ''}
+          <div class="duel-vs-banner">
+            ${renderAvatarHtml(myName, state.account.avatarBase64, 'user-avatar-sm')}
+            <div class="grow" style="min-width:0;">
+              <div class="fw-bold text-sm" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(myName)}</div>
+              <div class="text-xs" style="color:var(--accent);">Du (Spieler 1)</div>
+            </div>
+            <div class="fw-extra" style="color:var(--orange);font-size:16px;">VS</div>
+            <div class="grow" style="min-width:0;text-align:right;">
+              <div class="fw-bold text-sm" style="color:${readyToDuel ? 'var(--orange)' : 'var(--text-muted)'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                ${readyToDuel ? escapeHtml(opponentName) : 'Gegner wählen ↓'}
               </div>
-            `).join('')}
+              <div class="text-xs text-muted">Gegner</div>
+            </div>
+            ${readyToDuel ? renderAvatarHtml(opponentName, opponentAvatar, 'user-avatar-sm') : ''}
           </div>
 
-          ${state.localPlayers.length < 6 ? `
-            <button class="btn btn-outline btn-full" id="btn-pnp-add">+ Weiteren Kommilitonen hinzufügen (${state.localPlayers.length}/6)</button>
-          ` : ''}
+          <div class="chips-scroll">
+            <button class="chip ${!state.useManualOpponent ? 'active' : ''}" data-duel-mode="LIST">Registrierte User (${otherUsers.length})</button>
+            <button class="chip ${state.useManualOpponent ? 'active orange' : ''}" data-duel-mode="MANUAL">Gast manuell</button>
+          </div>
+
+          ${!state.useManualOpponent ? `
+            <input id="duel-search" class="text-input" type="search" placeholder="🔍 Gegner suchen (Name, Login, Team)…" value="${escapeHtml(state.duelSearch)}">
+            ${state.allUsersStatus === 'LOADING' ? `
+              <div class="text-sm text-muted" style="text-align:center;padding:10px;">Lade registrierte User…</div>
+            ` : filteredOpponents.length === 0 ? `
+              <div class="callout callout-neutral text-sm text-muted">
+                ${state.allUsersStatus !== 'ONLINE'
+                  ? 'Offline – User-Liste nicht erreichbar. Wähle oben „Gast manuell“.'
+                  : 'Keine passenden anderen registrierten User gefunden.'}
+              </div>
+            ` : `
+              <div class="duel-user-list">
+                ${filteredOpponents.map((opp) => {
+                  const sel = opp.userKey === state.selectedOpponentKey;
+                  const oppFull = ProgressStore.accountFullName(opp);
+                  return `
+                    <div class="duel-user-row ${sel ? 'selected' : ''}" data-pick-opponent="${escapeHtml(opp.userKey)}">
+                      ${renderAvatarHtml(oppFull, opp.avatarBase64, 'user-avatar-sm')}
+                      <div class="grow" style="min-width:0;">
+                        <div class="fw-bold text-sm" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(oppFull)}</div>
+                        <div class="text-xs text-muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(opp.username)}${opp.teamName ? ` · ${escapeHtml(opp.teamName)}` : ''}</div>
+                      </div>
+                      <div class="text-xs fw-extra" style="color:${sel ? 'var(--orange)' : 'var(--primary)'};">${opp.totalScore || 0} Pkt.</div>
+                      ${sel ? '<span style="color:var(--orange);font-weight:900;">✓</span>' : ''}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            `}
+          ` : `
+            <div class="field-group">
+              <label class="field-label" for="duel-manual-opp">Name des Gast-Gegners *</label>
+              <input id="duel-manual-opp" class="text-input" maxlength="36" placeholder="Name eingeben" value="${escapeHtml(state.manualOpponentName)}">
+            </div>
+          `}
 
           ${renderTopicAndCountSelectorHtml()}
 
-          <button class="btn btn-orange btn-full" id="btn-pnp-start" style="padding:13px;">▶ Lernteam-Duell starten (${state.localPlayers.length} Spieler)</button>
+          <button class="btn btn-orange btn-full" id="btn-pnp-start" style="padding:13px;" ${readyToDuel ? '' : 'disabled'}>
+            ${readyToDuel ? `▶ 1:1 Duell gegen ${escapeHtml(opponentName)} starten` : 'Zuerst Gegner aus Liste wählen'}
+          </button>
         </section>
       `;
     }
@@ -1986,13 +2414,111 @@
     `;
   }
 
+  // --- SUPER-USER ADMIN CONSOLE (Frank.Rueckert) ---
+  function renderSuperUserAdminScreen() {
+    const au = state.adminUi;
+    const q = String(au.search || '').trim().toLowerCase();
+    const filtered = (au.users || []).filter((u) => {
+      if (!q) return true;
+      return `${u.username} ${u.firstName} ${u.lastName} ${u.email} ${u.matriculationNumber} ${u.teamName}`.toLowerCase().includes(q);
+    });
+    const pendingCount = (au.users || []).filter((u) => u.resetRequestedAt > 0 && u.resetCodeExpiresAt > Date.now()).length;
+
+    return `
+      <header class="top-bar">
+        <button class="btn-icon" id="admin-back" aria-label="Zurück">←</button>
+        <div class="grow">
+          <div class="text-xs fw-extra" style="color:var(--orange);">SUPER-USER KONSOLE</div>
+          <div class="fw-extra" style="font-size:15px;">Nutzer-Verwaltung (${escapeHtml(state.account.username || 'Frank.Rueckert')})</div>
+        </div>
+        <button class="btn-icon" id="admin-refresh" aria-label="Aktualisieren" title="Aktualisieren">↻</button>
+      </header>
+      <main class="screen-body no-tabs">
+        <section class="card col" style="gap:8px;">
+          <div class="row-between">
+            <div class="fw-extra" style="font-size:14.5px;">📧 E-Mail-Reset-Webhook (Google Apps Script)</div>
+          </div>
+          <div class="text-xs text-muted">
+            Optional: Tragen Sie hier die Web-App-URL Ihres Google Apps Scripts (<code>scripts/password_reset_webhook.gs</code>) ein, damit Reset-Codes automatisch per E-Mail an Studierende versendet werden.
+          </div>
+          <input id="admin-webhook-url" class="text-input" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(au.webhookUrl || '')}">
+          <div class="row-between">
+            <span class="text-xs" style="color:var(--emerald);">${escapeHtml(au.webhookSavedMsg || '')}</span>
+            <button class="btn btn-primary" id="admin-webhook-save">Webhook speichern</button>
+          </div>
+        </section>
+
+        <section class="card col" style="gap:8px;">
+          <div class="row-between">
+            <div class="fw-extra">👥 Alle Accounts (${au.users.length})</div>
+            ${pendingCount > 0 ? `<span class="badge-warn">${pendingCount} Passwort-Reset offen</span>` : ''}
+          </div>
+          <input id="admin-search" class="text-input" type="search" placeholder="🔍 Name, Vorname.Nachname, Matrikelnummer, E-Mail oder Team…" value="${escapeHtml(au.search || '')}">
+          ${au.error ? `<div class="field-error">${escapeHtml(au.error)}</div>` : ''}
+        </section>
+
+        ${au.loading ? `
+          <div class="card text-sm text-muted" style="text-align:center;">Lade alle Nutzerkonten…</div>
+        ` : filtered.length === 0 ? `
+          <div class="card text-sm text-muted" style="text-align:center;">Keine passenden Nutzer gefunden.</div>
+        ` : filtered.map((u) => {
+          const isPending = u.resetRequestedAt > 0 && u.resetCodeExpiresAt > Date.now();
+          const full = ProgressStore.accountFullName(u);
+          const scoreVal = au.scoreInputs[u.userKey] !== undefined ? au.scoreInputs[u.userKey] : String(u.totalScore || 0);
+          const passVal = au.passInputs[u.userKey] || '';
+          const genCode = au.generatedCodes[u.userKey] || '';
+          return `
+            <article class="admin-user-card ${isPending ? 'pending-reset' : ''}">
+              <div class="row" style="align-items:center;">
+                ${renderAvatarHtml(full || u.username, u.avatarBase64, 'user-avatar-sm')}
+                <div class="grow">
+                  <div class="row" style="gap:6px;flex-wrap:wrap;">
+                    <span class="fw-extra">${escapeHtml(u.username)}</span>
+                    ${u.role === 'superadmin' ? '<span class="badge-super">SUPER-USER</span>' : ''}
+                    ${isPending ? '<span class="badge-warn">Passwort-Reset angefordert</span>' : ''}
+                  </div>
+                  <div class="text-xs text-muted">${escapeHtml(full)} · Matr.: <b>${escapeHtml(u.matriculationNumber || '–')}</b></div>
+                  <div class="text-xs text-muted">${escapeHtml(u.email || 'Keine E-Mail')}${u.teamName ? ` · 🛡️ ${escapeHtml(u.teamName)}` : ''}</div>
+                </div>
+                <div class="lb-score">
+                  <div class="lb-pts">${u.totalScore || 0} Pkt.</div>
+                  <div class="lb-grade">${u.gamesPlayed || 0} Spiele</div>
+                </div>
+              </div>
+
+              <div class="row" style="gap:6px;">
+                <input class="text-input grow" type="number" min="0" data-admin-score-inp="${escapeHtml(u.userKey)}" value="${escapeHtml(scoreVal)}" placeholder="Punkte">
+                <button class="btn btn-primary" data-admin-score-save="${escapeHtml(u.userKey)}">Punkte setzen</button>
+                <button class="btn btn-outline-danger" data-admin-score-zero="${escapeHtml(u.userKey)}">= 0</button>
+              </div>
+
+              <div class="row" style="gap:6px;">
+                <input class="text-input grow" type="password" data-admin-pass-inp="${escapeHtml(u.userKey)}" value="${escapeHtml(passVal)}" placeholder="Neues Passwort (min. 6)">
+                <button class="btn btn-outline" data-admin-pass-save="${escapeHtml(u.userKey)}">Passwort ändern</button>
+              </div>
+
+              <div class="admin-actions-row">
+                <button class="btn btn-outline-cyan" data-admin-gen-code="${escapeHtml(u.userKey)}">🔑 Reset-Code erzeugen</button>
+                ${(genCode && u.email) ? `
+                  <a class="btn btn-orange" style="text-decoration:none;" href="mailto:${encodeURIComponent(u.email)}?subject=${encodeURIComponent('ThermoHelper Passwort-Reset-Code')}&body=${encodeURIComponent(`Hallo ${u.username},\n\ndein 6-stelliger Reset-Code lautet: ${genCode}\n(15 Minuten gültig).\n\nViele Grüße\nProf. Dr.-Ing. Frank Rückert`)}">✉️ E-Mail öffnen (${escapeHtml(genCode)})</a>
+                ` : genCode ? `<span class="badge-warn">Code: <b>${escapeHtml(genCode)}</b></span>` : ''}
+              </div>
+            </article>
+          `;
+        }).join('')}
+      </main>
+    `;
+  }
+
   // ==================== MASTER RENDER & EVENT BINDING ====================
   function render() {
     if (!DATA) return;
     applyTheme();
     const root = document.getElementById('app');
 
-    if (state.passAndPlay && state.passAndPlay.awaitingHandoff) {
+    if (state.showSuperAdmin && ProgressStore.accountIsSuperAdmin(state.account)) {
+      root.innerHTML = renderSuperUserAdminScreen();
+    } else if (state.passAndPlay && state.passAndPlay.awaitingHandoff) {
       root.innerHTML = renderPassAndPlayHandoff();
     } else if (state.quiz) {
       root.innerHTML = renderQuizScreen();
@@ -2220,21 +2746,159 @@
         else render();
       };
     }
-    // Auth / Team Card events (shared across Challenge, Result & Profile)
+    // Super-User Admin Console Events
+    const adminBack = root.querySelector('#admin-back');
+    if (adminBack) adminBack.onclick = () => { state.showSuperAdmin = false; render(); };
+    const adminRefresh = root.querySelector('#admin-refresh');
+    if (adminRefresh) adminRefresh.onclick = () => loadAdminData(false);
+    const adminWebhookInp = root.querySelector('#admin-webhook-url');
+    if (adminWebhookInp) adminWebhookInp.oninput = () => { state.adminUi.webhookUrl = adminWebhookInp.value.trim(); };
+    const adminWebhookSave = root.querySelector('#admin-webhook-save');
+    if (adminWebhookSave) {
+      adminWebhookSave.onclick = async () => {
+        const st = await HighscoreServerClient.saveResetWebhookUrl(state.adminUi.webhookUrl, SERVER_URL);
+        state.adminUi.webhookSavedMsg = st === 'ONLINE' ? '✓ Webhook gespeichert' : '⚠️ Speichern fehlgeschlagen';
+        render();
+      };
+    }
+    const adminSearch = root.querySelector('#admin-search');
+    if (adminSearch) {
+      adminSearch.oninput = () => {
+        const pos = adminSearch.selectionStart;
+        state.adminUi.search = adminSearch.value;
+        render();
+        const fresh = document.getElementById('admin-search');
+        if (fresh) { fresh.focus(); fresh.setSelectionRange(pos, pos); }
+      };
+    }
+    root.querySelectorAll('[data-admin-score-inp]').forEach((inp) => {
+      inp.oninput = () => { state.adminUi.scoreInputs[inp.getAttribute('data-admin-score-inp')] = inp.value; };
+    });
+    root.querySelectorAll('[data-admin-pass-inp]').forEach((inp) => {
+      inp.oninput = () => { state.adminUi.passInputs[inp.getAttribute('data-admin-pass-inp')] = inp.value; };
+    });
+    root.querySelectorAll('[data-admin-score-save]').forEach((btn) => {
+      btn.onclick = async () => {
+        const key = btn.getAttribute('data-admin-score-save');
+        const val = parseInt(state.adminUi.scoreInputs[key] || '0', 10);
+        if (isNaN(val) || val < 0) { showToast('Bitte gültige Punkte >= 0 eingeben.'); return; }
+        const res = await HighscoreServerClient.adminSetUserScore(key, val, SERVER_URL);
+        if (res.status === 'SUCCESS' && res.account) {
+          if (res.account.userKey === state.account.userKey) setSavedAccount(res.account);
+          showToast(`Punkte für ${res.account.username} auf ${val} gesetzt.`);
+          loadAdminData(true);
+        } else {
+          showToast('Fehler beim Aktualisieren der Punkte.');
+        }
+      };
+    });
+    root.querySelectorAll('[data-admin-score-zero]').forEach((btn) => {
+      btn.onclick = async () => {
+        const key = btn.getAttribute('data-admin-score-zero');
+        const res = await HighscoreServerClient.adminSetUserScore(key, 0, SERVER_URL);
+        if (res.status === 'SUCCESS' && res.account) {
+          state.adminUi.scoreInputs[key] = '0';
+          if (res.account.userKey === state.account.userKey) setSavedAccount(res.account);
+          showToast(`Punkte für ${res.account.username} auf 0 zurückgesetzt.`);
+          loadAdminData(true);
+        } else {
+          showToast('Fehler beim Zurücksetzen.');
+        }
+      };
+    });
+    root.querySelectorAll('[data-admin-pass-save]').forEach((btn) => {
+      btn.onclick = async () => {
+        const key = btn.getAttribute('data-admin-pass-save');
+        const np = state.adminUi.passInputs[key] || '';
+        if (!ChallengeEngine.isValidPassword(np)) { showToast('Passwort muss min. 6 Zeichen haben.'); return; }
+        const res = await HighscoreServerClient.adminChangeUserPassword(key, np, SERVER_URL);
+        if (res.status === 'SUCCESS' && res.account) {
+          state.adminUi.passInputs[key] = '';
+          if (res.account.userKey === state.account.userKey) setSavedAccount(res.account);
+          showToast(`Passwort für ${res.account.username} geändert.`);
+          loadAdminData(true);
+        } else {
+          showToast('Fehler beim Passwort-Ändern.');
+        }
+      };
+    });
+    root.querySelectorAll('[data-admin-gen-code]').forEach((btn) => {
+      btn.onclick = async () => {
+        const key = btn.getAttribute('data-admin-gen-code');
+        const res = await HighscoreServerClient.adminGenerateResetCode(key, SERVER_URL);
+        if (res.status === 'SUCCESS' && res.generatedResetCode) {
+          state.adminUi.generatedCodes[key] = res.generatedResetCode;
+          showToast(res.emailSent
+            ? `Code ${res.generatedResetCode} erstellt & per E-Mail gesendet!`
+            : `Code ${res.generatedResetCode} erstellt – E-Mail-Button verfügbar.`);
+          loadAdminData(true);
+        } else {
+          showToast('Fehler beim Erzeugen des Reset-Codes.');
+        }
+      };
+    });
+
+    // Auth / Account Card events (shared across Challenge, Result & Profile)
+    root.querySelectorAll('[data-auth-screen]').forEach((btn) => {
+      btn.onclick = () => {
+        state.authUi.mode = btn.getAttribute('data-auth-screen');
+        state.authUi.error = null;
+        state.authUi.info = null;
+        render();
+      };
+    });
+    const authLoginInp = root.querySelector('#auth-login-input');
+    if (authLoginInp) authLoginInp.oninput = () => { state.authUi.loginInput = authLoginInp.value; state.authUi.error = null; };
+    const authLoginPass = root.querySelector('#auth-login-pass');
+    if (authLoginPass) authLoginPass.oninput = () => { state.authUi.loginPassword = authLoginPass.value; state.authUi.error = null; };
+
     const authFirst = root.querySelector('#auth-first');
     if (authFirst) {
-      authFirst.oninput = () => {
-        state.authUi.firstName = authFirst.value.slice(0, 24);
-        state.authUi.error = null;
-      };
+      authFirst.oninput = () => { state.authUi.firstName = authFirst.value.slice(0, 24); state.authUi.error = null; };
     }
     const authLast = root.querySelector('#auth-last');
     if (authLast) {
-      authLast.oninput = () => {
-        state.authUi.lastName = authLast.value.slice(0, 24);
-        state.authUi.error = null;
+      authLast.oninput = () => { state.authUi.lastName = authLast.value.slice(0, 24); state.authUi.error = null; };
+    }
+    const authEmail = root.querySelector('#auth-email');
+    if (authEmail) authEmail.oninput = () => { state.authUi.email = authEmail.value.slice(0, 80); state.authUi.error = null; };
+    const authMatrikel = root.querySelector('#auth-matrikel');
+    if (authMatrikel) authMatrikel.oninput = () => { state.authUi.matriculationNumber = authMatrikel.value.slice(0, 20); state.authUi.error = null; };
+    const authRegPass = root.querySelector('#auth-reg-pass');
+    if (authRegPass) authRegPass.oninput = () => { state.authUi.password = authRegPass.value.slice(0, 64); state.authUi.error = null; };
+
+    const authAvatarFile = root.querySelector('#auth-avatar-file');
+    if (authAvatarFile) {
+      authAvatarFile.onchange = async () => {
+        const file = authAvatarFile.files && authAvatarFile.files[0];
+        if (!file) return;
+        try {
+          state.authUi.avatarBase64 = await compressAvatarFile(file);
+          render();
+        } catch (err) {
+          state.authUi.error = err.message || 'Bild konnte nicht verarbeitet werden.';
+          render();
+        }
       };
     }
+    const authAvatarRemove = root.querySelector('#auth-avatar-remove');
+    if (authAvatarRemove) {
+      authAvatarRemove.onclick = () => { state.authUi.avatarBase64 = ''; render(); };
+    }
+
+    const authResetLogin = root.querySelector('#auth-reset-login');
+    if (authResetLogin) authResetLogin.oninput = () => { state.authUi.resetLoginInput = authResetLogin.value; state.authUi.error = null; };
+    const authResetEmail = root.querySelector('#auth-reset-email');
+    if (authResetEmail) authResetEmail.oninput = () => { state.authUi.resetEmail = authResetEmail.value; state.authUi.error = null; };
+    const authResetCode = root.querySelector('#auth-reset-code');
+    if (authResetCode) authResetCode.oninput = () => { state.authUi.resetCode = authResetCode.value.slice(0, 6); state.authUi.error = null; };
+    const authResetNewPass = root.querySelector('#auth-reset-newpass');
+    if (authResetNewPass) authResetNewPass.oninput = () => { state.authUi.resetNewPassword = authResetNewPass.value.slice(0, 64); state.authUi.error = null; };
+    const authResetHaveCode = root.querySelector('#auth-reset-have-code');
+    if (authResetHaveCode) authResetHaveCode.onclick = () => { state.authUi.resetStep = 'CODE'; state.authUi.error = null; render(); };
+    const authResetBackReq = root.querySelector('#auth-reset-back-req');
+    if (authResetBackReq) authResetBackReq.onclick = () => { state.authUi.resetStep = 'REQUEST'; state.authUi.error = null; render(); };
+
     root.querySelectorAll('[data-auth-mode]').forEach((btn) => {
       btn.onclick = () => {
         const mode = btn.getAttribute('data-auth-mode');
@@ -2255,10 +2919,7 @@
     });
     const authTeamName = root.querySelector('#auth-team-name');
     if (authTeamName) {
-      authTeamName.oninput = () => {
-        state.authUi.teamName = authTeamName.value.slice(0, 28);
-        state.authUi.error = null;
-      };
+      authTeamName.oninput = () => { state.authUi.teamName = authTeamName.value.slice(0, 28); state.authUi.error = null; };
     }
     const authTeamKey = root.querySelector('#auth-team-key');
     if (authTeamKey) {
@@ -2270,158 +2931,390 @@
     }
     const authRollKey = root.querySelector('#auth-roll-key');
     if (authRollKey) {
-      authRollKey.onclick = () => {
-        state.authUi.teamKey = ChallengeEngine.generateTeamKey();
-        state.authUi.error = null;
-        render();
-      };
+      authRollKey.onclick = () => { state.authUi.teamKey = ChallengeEngine.generateTeamKey(); state.authUi.error = null; render(); };
     }
     const authEdit = root.querySelector('#auth-edit');
     if (authEdit) {
-      authEdit.onclick = () => {
-        syncAuthUiFromProfile(true);
-        loadRegisteredTeams();
-        render();
-      };
+      authEdit.onclick = () => { syncAuthUiFromAccount(true); loadRegisteredTeams(); render(); };
     }
     const authJoinTeamBtn = root.querySelector('#auth-join-team-btn');
     if (authJoinTeamBtn) {
       authJoinTeamBtn.onclick = () => {
-        syncAuthUiFromProfile(true, 'JOIN');
-        loadRegisteredTeams();
+        syncAuthUiFromAccount(true, 'JOIN');
+        state.authUi.teamName = '';
+        state.authUi.teamKey = '';
+        loadRegisteredTeams(true);
         render();
+      };
+    }
+    const authLeaveTeam = root.querySelector('#auth-leave-team');
+    if (authLeaveTeam) {
+      authLeaveTeam.onclick = () => {
+        openInfoModal(
+          'Team wirklich verlassen?',
+          `<div class="text-sm">Möchtest du das Team <b>${escapeHtml(state.account.teamName || '')}</b> verlassen? Deine persönlichen Account-Punkte (<b>${state.account.totalScore || 0} Pkt.</b>) bleiben vollständig erhalten.</div>`,
+          `<button class="btn btn-outline" id="cancel-leave-team">Abbrechen</button>
+           <button class="btn btn-outline-danger" id="confirm-leave-team">Team verlassen</button>`
+        );
+        document.getElementById('cancel-leave-team').onclick = closeInfoModal;
+        document.getElementById('confirm-leave-team').onclick = async () => {
+          closeInfoModal();
+          const next = {
+            ...state.account,
+            teamName: '',
+            teamKey: '',
+            teamScore: 0,
+            teamCorrect: 0,
+            teamQuestions: 0,
+            teamGamesPlayed: 0
+          };
+          const res = await HighscoreServerClient.updateUserAccount(next, SERVER_URL);
+          if (res.status === 'ONLINE' && res.account) {
+            setSavedAccount(res.account);
+            showToast('Du hast das Team verlassen.');
+            render();
+          } else {
+            showToast('Server nicht erreichbar – bitte Internet prüfen.');
+          }
+        };
+      };
+    }
+    const authOpenAdmin = root.querySelector('#auth-open-admin');
+    if (authOpenAdmin) {
+      authOpenAdmin.onclick = () => {
+        state.showSuperAdmin = true;
+        render();
+        loadAdminData(false);
+      };
+    }
+    const authResetScore = root.querySelector('#auth-reset-score');
+    if (authResetScore) {
+      authResetScore.onclick = () => {
+        openInfoModal(
+          'Highscore-Punkte auf 0 zurücksetzen?',
+          '<div class="text-sm">Deine gespeicherten Account-Punkte (Einzel- und Team-Punkte dieses Accounts) werden dauerhaft auf 0 zurückgesetzt. Deine Lern-XP und Abzeichen bleiben erhalten.</div>',
+          `<button class="btn btn-outline" id="cancel-score-zero">Abbrechen</button>
+           <button class="btn btn-outline-danger" id="confirm-score-zero">Auf 0 zurücksetzen</button>`
+        );
+        document.getElementById('cancel-score-zero').onclick = closeInfoModal;
+        document.getElementById('confirm-score-zero').onclick = async () => {
+          closeInfoModal();
+          const res = await HighscoreServerClient.resetUserScore(state.account.userKey, SERVER_URL);
+          if (res.status === 'ONLINE' && res.account) {
+            setSavedAccount(res.account);
+            showToast('Deine Punkte wurden auf 0 zurückgesetzt.');
+          } else {
+            const localZero = {
+              ...state.account,
+              totalScore: 0, totalCorrect: 0, totalQuestions: 0, gamesPlayed: 0,
+              teamScore: 0, teamCorrect: 0, teamQuestions: 0, teamGamesPlayed: 0
+            };
+            setSavedAccount(localZero);
+            showToast('Offline: Punkte lokal auf 0 gesetzt.');
+          }
+          render();
+        };
       };
     }
     const authLogout = root.querySelector('#auth-logout');
     if (authLogout) {
       authLogout.onclick = () => {
-        state.profile = ProgressStore.clearHighscoreProfile();
-        syncAuthUiFromProfile(true, 'NONE');
+        state.showSuperAdmin = false;
+        state.account = ProgressStore.clearUserAccount();
+        state.authUi.mode = 'LOGIN';
+        state.authUi.loginPassword = '';
+        syncAuthUiFromAccount(false, 'NONE');
         showToast('Abgemeldet.');
         render();
       };
     }
     const authCancel = root.querySelector('#auth-cancel');
-    if (authCancel) {
-      authCancel.onclick = () => {
-        syncAuthUiFromProfile(false);
+    if (authCancel) authCancel.onclick = () => { syncAuthUiFromAccount(false); render(); };
+    const authCancelBtn = root.querySelector('#auth-cancel-btn');
+    if (authCancelBtn) authCancelBtn.onclick = () => { syncAuthUiFromAccount(false); render(); };
+
+    async function resolveTeamFromForm(requireTeam, fullName) {
+      const effectiveMode = (requireTeam && state.authUi.teamMode === 'NONE') ? 'JOIN' : state.authUi.teamMode;
+      if (effectiveMode === 'NONE') return { ok: true, teamName: '', teamKey: '' };
+      const cleanTeam = ChallengeEngine.normalizeTeamName(state.authUi.teamName);
+      const cleanKey = ChallengeEngine.normalizeTeamKey(state.authUi.teamKey);
+      const slug = ChallengeEngine.teamSlug(cleanTeam);
+      if (cleanTeam.length < 2 || !slug) {
+        return { ok: false, error: 'Bitte gib einen gültigen Teamnamen ein.' };
+      }
+      if (!ChallengeEngine.isValidTeamKey(cleanKey)) {
+        return { ok: false, error: 'Der Team-Schlüssel muss mindestens 4 Zeichen (Buchstaben/Ziffern) lang sein.' };
+      }
+      const authRes = effectiveMode === 'CREATE'
+        ? await HighscoreServerClient.createTeam(cleanTeam, cleanKey, fullName, SERVER_URL)
+        : await HighscoreServerClient.verifyAndJoinTeam(cleanTeam, cleanKey, SERVER_URL);
+      if (authRes.status === 'SUCCESS' && authRes.team) {
+        ProgressStore.saveVerifiedTeam(authRes.team);
+        if (!state.registeredTeams.some((t) => t.slug === authRes.team.slug)) {
+          state.registeredTeams = [...state.registeredTeams, authRes.team]
+            .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        }
+        return { ok: true, teamName: authRes.team.name, teamKey: cleanKey };
+      }
+      if (authRes.status === 'INVALID_KEY') return { ok: false, error: `Falscher Team-Schlüssel für „${cleanTeam}“!` };
+      if (authRes.status === 'NOT_FOUND') return { ok: false, error: `Team „${cleanTeam}“ existiert noch nicht. Wähle „Neues Team gründen“.` };
+      if (authRes.status === 'ALREADY_EXISTS') return { ok: false, error: `Team „${cleanTeam}“ existiert bereits. Wähle „Team beitreten“.` };
+      const cached = effectiveMode === 'JOIN' ? ProgressStore.loadVerifiedTeam(slug) : null;
+      if (cached && ChallengeEngine.hashTeamKey(slug, cleanKey) === cached.keyHash) {
+        return { ok: true, teamName: cached.name, teamKey: cleanKey };
+      }
+      return { ok: false, error: 'Team konnte nicht geprüft werden (Internet nötig).' };
+    }
+
+    async function handlePostLoginSuccess(loggedInAccount) {
+      setSavedAccount(loggedInAccount);
+      if (state.result && !state.result.autoSubmitted && state.result.correctAnswers > 0 && state.result.roundScore > 0) {
+        const r = state.result;
+        const grade = r.universityGrade || GamificationEngine.calculateUniversityGrade(r.correctAnswers, r.totalQuestions);
+        const cleanTeam = ProgressStore.accountHasTeam(state.account)
+          ? ChallengeEngine.normalizeTeamName(state.account.teamName)
+          : '';
+        const entryId = ChallengeEngine.generateEntryId();
+        const globalEntry = {
+          playerName: ProgressStore.accountFullName(state.account),
+          correctCount: r.correctAnswers,
+          totalQuestions: r.totalQuestions,
+          score: r.roundScore,
+          gradeText: grade.grade,
+          durationSeconds: 0,
+          timestampMillis: Date.now(),
+          roomCode: 'GLOBAL',
+          teamName: cleanTeam,
+          entryId,
+          gamesPlayed: 1,
+          gameMode: r.mode,
+          userKey: state.account.userKey || '',
+          avatarBase64: state.account.avatarBase64 || ''
+        };
+        ProgressStore.saveLocalChallengeEntry(globalEntry);
+        r.autoSubmitted = true;
+        r.entryId = entryId;
+        r.syncStatus = 'LOADING';
         render();
+        const [creditRes, legacySt] = await Promise.all([
+          HighscoreServerClient.creditUserScore(state.account.userKey, r.roundScore, r.correctAnswers, r.totalQuestions, SERVER_URL),
+          HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL)
+        ]);
+        if (creditRes.account) setSavedAccount(creditRes.account);
+        if (state.result && state.result.entryId === entryId) {
+          state.result.syncStatus = creditRes.status === 'ONLINE' ? 'ONLINE' : legacySt;
+          render();
+        }
+        showToast(creditRes.status === 'ONLINE' ? `+${r.roundScore} Punkte auf ${state.account.username} gutgeschrieben! 🏆` : `+${r.roundScore} Punkte lokal gespeichert!`);
+      } else {
+        showToast(`Angemeldet als ${state.account.username}!`);
+        render();
+      }
+    }
+
+    const authLoginSubmit = root.querySelector('#auth-login-submit');
+    if (authLoginSubmit) {
+      authLoginSubmit.onclick = async () => {
+        if (!String(state.authUi.loginInput || '').trim() || !state.authUi.loginPassword) {
+          state.authUi.error = 'Bitte Benutzername (Vorname.Nachname) oder E-Mail und Passwort eingeben.';
+          render();
+          return;
+        }
+        state.authUi.busy = true;
+        state.authUi.error = null;
+        render();
+        const res = await HighscoreServerClient.loginUser(state.authUi.loginInput, state.authUi.loginPassword, SERVER_URL);
+        state.authUi.busy = false;
+        if (res.status === 'SUCCESS' && res.account) {
+          state.authUi.loginPassword = '';
+          await handlePostLoginSuccess(res.account);
+        } else if (res.status === 'USER_NOT_FOUND') {
+          state.authUi.error = 'Kein Account mit diesem Benutzernamen / E-Mail gefunden. Bitte zuerst registrieren.';
+          render();
+        } else if (res.status === 'INVALID_PASSWORD') {
+          state.authUi.error = 'Falsches Passwort! Bei Bedarf „Passwort?“ nutzen.';
+          render();
+        } else {
+          state.authUi.error = 'Anmeldung fehlgeschlagen (Internetverbindung prüfen).';
+          render();
+        }
       };
     }
-    const authSubmit = root.querySelector('#auth-submit');
-    if (authSubmit) {
-      authSubmit.onclick = async () => {
-        const requireTeam = authSubmit.getAttribute('data-require-team') === '1';
-        const effectiveMode = (requireTeam && state.authUi.teamMode === 'NONE') ? 'JOIN' : state.authUi.teamMode;
+
+    const authRegisterSubmit = root.querySelector('#auth-register-submit');
+    if (authRegisterSubmit) {
+      authRegisterSubmit.onclick = async () => {
+        const requireTeam = authRegisterSubmit.getAttribute('data-require-team') === '1';
         const cleanFirst = ChallengeEngine.normalizeNamePart(state.authUi.firstName);
         const cleanLast = ChallengeEngine.normalizeNamePart(state.authUi.lastName);
         if (!ChallengeEngine.isValidFullName(cleanFirst, cleanLast)) {
-          state.authUi.error = 'Bitte gib deinen vollständigen Vornamen und Nachnamen ein (je mindestens 2 Buchstaben).';
+          state.authUi.error = 'Bitte Vor- und Nachnamen angeben (je mindestens 2 Buchstaben).';
+          render();
+          return;
+        }
+        if (!ChallengeEngine.isValidEmail(state.authUi.email)) {
+          state.authUi.error = 'Bitte eine gültige E-Mail-Adresse für den Passwort-Reset eingeben.';
+          render();
+          return;
+        }
+        if (!ChallengeEngine.isValidMatriculationNumber(state.authUi.matriculationNumber)) {
+          state.authUi.error = 'Bitte Matrikelnummer eingeben (min. 4 Zeichen).';
+          render();
+          return;
+        }
+        if (!ChallengeEngine.isValidPassword(state.authUi.password)) {
+          state.authUi.error = 'Das Passwort muss mindestens 6 Zeichen lang sein.';
+          render();
+          return;
+        }
+        state.authUi.busy = true;
+        state.authUi.error = null;
+        render();
+
+        const teamRes = await resolveTeamFromForm(requireTeam, ChallengeEngine.buildFullName(cleanFirst, cleanLast));
+        if (!teamRes.ok) {
+          state.authUi.busy = false;
+          state.authUi.error = teamRes.error;
           render();
           return;
         }
 
-        let nextProfile = null;
-        if (effectiveMode === 'NONE') {
-          nextProfile = { firstName: cleanFirst, lastName: cleanLast, teamName: '', teamKey: '' };
-        } else {
-          const cleanTeam = ChallengeEngine.normalizeTeamName(state.authUi.teamName);
-          const cleanKey = ChallengeEngine.normalizeTeamKey(state.authUi.teamKey);
-          const slug = ChallengeEngine.teamSlug(cleanTeam);
-          if (cleanTeam.length < 2 || !slug) {
-            state.authUi.error = 'Bitte gib einen gültigen Teamnamen ein.';
-            render();
-            return;
-          }
-          if (!ChallengeEngine.isValidTeamKey(cleanKey)) {
-            state.authUi.error = 'Der Team-Schlüssel muss mindestens 4 Zeichen (Buchstaben/Ziffern) lang sein.';
-            render();
-            return;
-          }
+        const regRes = await HighscoreServerClient.registerUser({
+          firstName: cleanFirst,
+          lastName: cleanLast,
+          email: state.authUi.email,
+          matriculationNumber: state.authUi.matriculationNumber,
+          rawPassword: state.authUi.password,
+          avatarBase64: state.authUi.avatarBase64,
+          teamName: teamRes.teamName,
+          teamKey: teamRes.teamKey
+        }, SERVER_URL);
+        state.authUi.busy = false;
 
-          state.authUi.busy = true;
-          state.authUi.error = null;
+        if (regRes.status === 'SUCCESS' && regRes.account) {
+          state.authUi.password = '';
+          await handlePostLoginSuccess(regRes.account);
+        } else if (regRes.status === 'USER_EXISTS') {
+          state.authUi.error = `Der Account „${ChallengeEngine.buildUsername(cleanFirst, cleanLast)}“ existiert bereits! Bitte im Tab „Anmelden“ einloggen.`;
           render();
+        } else {
+          state.authUi.error = 'Registrierung fehlgeschlagen (Internetverbindung prüfen).';
+          render();
+        }
+      };
+    }
 
-          const fullName = ChallengeEngine.buildFullName(cleanFirst, cleanLast);
-          const authRes = effectiveMode === 'CREATE'
-            ? await HighscoreServerClient.createTeam(cleanTeam, cleanKey, fullName, SERVER_URL)
-            : await HighscoreServerClient.verifyAndJoinTeam(cleanTeam, cleanKey, SERVER_URL);
+    const authSaveProfile = root.querySelector('#auth-save-profile');
+    if (authSaveProfile) {
+      authSaveProfile.onclick = async () => {
+        const requireTeam = authSaveProfile.getAttribute('data-require-team') === '1';
+        if (!ChallengeEngine.isValidEmail(state.authUi.email)) {
+          state.authUi.error = 'Bitte eine gültige E-Mail-Adresse eingeben.';
+          render();
+          return;
+        }
+        if (!ChallengeEngine.isValidMatriculationNumber(state.authUi.matriculationNumber)) {
+          state.authUi.error = 'Bitte eine gültige Matrikelnummer eingeben.';
+          render();
+          return;
+        }
+        state.authUi.busy = true;
+        state.authUi.error = null;
+        render();
+
+        const teamRes = await resolveTeamFromForm(requireTeam, ProgressStore.accountFullName(state.account));
+        if (!teamRes.ok) {
           state.authUi.busy = false;
-
-          if (authRes.status === 'SUCCESS' && authRes.team) {
-            ProgressStore.saveVerifiedTeam(authRes.team);
-            if (!state.registeredTeams.some((t) => t.slug === authRes.team.slug)) {
-              state.registeredTeams = [...state.registeredTeams, authRes.team]
-                .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-            }
-            nextProfile = { firstName: cleanFirst, lastName: cleanLast, teamName: authRes.team.name, teamKey: cleanKey };
-          } else if (authRes.status === 'INVALID_KEY') {
-            state.authUi.error = `Falscher Team-Schlüssel für „${cleanTeam}“! Bitte überprüfe den Schlüssel.`;
-            render();
-            return;
-          } else if (authRes.status === 'NOT_FOUND') {
-            state.authUi.error = `Team „${cleanTeam}“ wurde noch nicht gegründet. Wähle „Neues Team gründen“, um es mit deinem Schlüssel anzulegen.`;
-            render();
-            return;
-          } else if (authRes.status === 'ALREADY_EXISTS') {
-            state.authUi.error = `Ein Team mit dem Namen „${(authRes.team && authRes.team.name) || cleanTeam}“ existiert bereits. Wähle „Team beitreten“ und gib den passenden Schlüssel ein.`;
-            render();
-            return;
-          } else if (authRes.status === 'OFFLINE') {
-            const cached = effectiveMode === 'JOIN' ? ProgressStore.loadVerifiedTeam(slug) : null;
-            if (cached && ChallengeEngine.hashTeamKey(slug, cleanKey) === cached.keyHash) {
-              nextProfile = { firstName: cleanFirst, lastName: cleanLast, teamName: cached.name, teamKey: cleanKey };
-            } else {
-              state.authUi.error = 'Keine Verbindung zum Server – zum Gründen oder erstmaligen Beitreten eines Teams wird Internet benötigt.';
-              render();
-              return;
-            }
-          } else {
-            state.authUi.error = 'Bitte prüfe Teamname und Team-Schlüssel (Server nicht erreichbar).';
-            render();
-            return;
-          }
+          state.authUi.error = teamRes.error;
+          render();
+          return;
         }
 
-        state.profile = ProgressStore.saveHighscoreProfile(nextProfile);
-        syncAuthUiFromProfile(false);
-
-        // If triggered from ResultScreen to claim points of the just-finished game:
-        if (state.result && !state.result.autoSubmitted && state.result.correctAnswers > 0 && state.result.roundScore > 0) {
-          const r = state.result;
-          const grade = r.universityGrade || GamificationEngine.calculateUniversityGrade(r.correctAnswers, r.totalQuestions);
-          const cleanTeam = ProgressStore.profileHasTeam(state.profile)
-            ? ChallengeEngine.normalizeTeamName(state.profile.teamName)
-            : '';
-          const entryId = ChallengeEngine.generateEntryId();
-          const globalEntry = {
-            playerName: ProgressStore.profileFullName(state.profile),
-            correctCount: r.correctAnswers,
-            totalQuestions: r.totalQuestions,
-            score: r.roundScore,
-            gradeText: grade.grade,
-            durationSeconds: 0,
-            timestampMillis: Date.now(),
-            roomCode: 'GLOBAL',
-            teamName: cleanTeam,
-            entryId,
-            gamesPlayed: 1,
-            gameMode: r.mode
-          };
-          ProgressStore.saveLocalChallengeEntry(globalEntry);
-          r.autoSubmitted = true;
-          r.entryId = entryId;
-          r.syncStatus = 'LOADING';
+        const teamChanged = ChallengeEngine.teamSlug(teamRes.teamName) !== ChallengeEngine.teamSlug(state.account.teamName);
+        const updatedLocal = {
+          ...state.account,
+          email: ChallengeEngine.normalizeEmail(state.authUi.email),
+          matriculationNumber: ChallengeEngine.normalizeMatriculationNumber(state.authUi.matriculationNumber),
+          avatarBase64: state.authUi.avatarBase64,
+          teamName: teamRes.teamName,
+          teamKey: teamRes.teamKey,
+          teamScore: teamChanged ? 0 : (state.account.teamScore || 0),
+          teamCorrect: teamChanged ? 0 : (state.account.teamCorrect || 0),
+          teamQuestions: teamChanged ? 0 : (state.account.teamQuestions || 0),
+          teamGamesPlayed: teamChanged ? 0 : (state.account.teamGamesPlayed || 0)
+        };
+        const res = await HighscoreServerClient.updateUserAccount(updatedLocal, SERVER_URL);
+        state.authUi.busy = false;
+        if (res.status === 'ONLINE' && res.account) {
+          setSavedAccount(res.account);
+          showToast('Account-Änderungen gespeichert!');
           render();
-          const st = await HighscoreServerClient.postChallengeScore(globalEntry, SERVER_URL);
-          if (state.result && state.result.entryId === entryId) {
-            state.result.syncStatus = st;
-            render();
-          }
-          showToast(st === 'ONLINE' ? `+${r.roundScore} Punkte online gutgeschrieben! 🏆` : `+${r.roundScore} Punkte lokal gespeichert!`);
         } else {
-          showToast('Anmeldung gespeichert!');
+          state.authUi.error = 'Änderungen konnten nicht auf dem Server gespeichert werden.';
+          render();
+        }
+      };
+    }
+
+    const authResetRequest = root.querySelector('#auth-reset-request');
+    if (authResetRequest) {
+      authResetRequest.onclick = async () => {
+        state.authUi.busy = true;
+        state.authUi.error = null;
+        state.authUi.info = null;
+        render();
+        const res = await HighscoreServerClient.requestPasswordReset(
+          state.authUi.resetLoginInput,
+          state.authUi.resetEmail,
+          SERVER_URL
+        );
+        state.authUi.busy = false;
+        if (res.status === 'SUCCESS') {
+          state.authUi.resetStep = 'CODE';
+          state.authUi.info = res.emailSent
+            ? 'Ein 6-stelliger Reset-Code wurde an deine E-Mail-Adresse gesendet (15 Min. gültig).'
+            : 'Anfrage gespeichert! Prüfe deinen Posteingang oder wende dich an Prof. Frank Rückert (Super-User Konsole) für den Reset-Code.';
+          render();
+        } else if (res.status === 'USER_NOT_FOUND') {
+          state.authUi.error = 'Account nicht gefunden.';
+          render();
+        } else if (res.status === 'EMAIL_MISMATCH') {
+          state.authUi.error = 'Die eingegebene E-Mail stimmt nicht mit dem hinterlegten Account überein.';
+          render();
+        } else {
+          state.authUi.error = 'Bitte Benutzername und hinterlegte E-Mail prüfen (Internet erforderlich).';
+          render();
+        }
+      };
+    }
+
+    const authResetComplete = root.querySelector('#auth-reset-complete');
+    if (authResetComplete) {
+      authResetComplete.onclick = async () => {
+        state.authUi.busy = true;
+        state.authUi.error = null;
+        render();
+        const res = await HighscoreServerClient.completePasswordReset(
+          state.authUi.resetLoginInput,
+          state.authUi.resetCode,
+          state.authUi.resetNewPassword,
+          SERVER_URL
+        );
+        state.authUi.busy = false;
+        if (res.status === 'SUCCESS' && res.account) {
+          state.authUi.resetCode = '';
+          state.authUi.resetNewPassword = '';
+          state.authUi.resetStep = 'REQUEST';
+          state.authUi.mode = 'LOGIN';
+          await handlePostLoginSuccess(res.account);
+        } else if (res.status === 'RESET_CODE_EXPIRED') {
+          state.authUi.error = 'Der Reset-Code ist abgelaufen (15 Min.) – bitte neuen Code anfordern.';
+          render();
+        } else if (res.status === 'INVALID_RESET_CODE') {
+          state.authUi.error = 'Falscher Reset-Code.';
+          render();
+        } else {
+          state.authUi.error = 'Bitte gültigen 6-stelligen Code und neues Passwort (min. 6 Zeichen) eingeben.';
           render();
         }
       };
@@ -2460,11 +3353,11 @@
           cr.roomCode || ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE,
           cr.topicFilter,
           e ? e.totalQuestions : 9,
-          e ? e.playerName : (ProgressStore.profileFullName(state.profile) || 'Dein Lernteam-Buddy'),
-          e ? e.teamName : (ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : ''),
+          e ? e.playerName : (ProgressStore.accountFullName(state.account) || 'Dein Lernteam-Buddy'),
+          e ? e.teamName : (ProgressStore.accountHasTeam(state.account) ? state.account.teamName : ''),
           e ? e.correctCount : null,
           e ? e.totalQuestions : null,
-          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamKey : ''
+          ProgressStore.accountHasTeam(state.account) ? state.account.teamKey : ''
         );
         shareText('ThermoHelper Challenge-Ergebnis', txt);
       };
@@ -2478,6 +3371,7 @@
         loadRegisteredTeams();
         if (state.challengeSubTab === 'TEAM_CHALLENGE' && state.teamBoard.status === 'IDLE') loadTeamChallengeBoard(true);
         if (state.challengeSubTab === 'GLOBAL_BOARD' && state.globalBoard.status === 'IDLE') loadGlobalLeaderboard(true);
+        if (state.challengeSubTab === 'PASS_AND_PLAY' && state.allUsersStatus === 'IDLE') loadAllUsersForDuel(true);
       };
     });
     const chRoom = root.querySelector('#ch-room-code');
@@ -2513,11 +3407,11 @@
           ChallengeEngine.OPEN_TEAM_CHALLENGE_CODE,
           state.selectedTopic,
           state.selectedQuestionCount,
-          ProgressStore.profileFullName(state.profile) || 'Dein Lernteam-Buddy',
-          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : '',
+          ProgressStore.accountFullName(state.account) || 'Dein Lernteam-Buddy',
+          ProgressStore.accountHasTeam(state.account) ? state.account.teamName : '',
           null,
           null,
-          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamKey : ''
+          ProgressStore.accountHasTeam(state.account) ? state.account.teamKey : ''
         );
         shareText('ThermoHelper Team-Challenge', txt);
       };
@@ -2540,8 +3434,8 @@
           code,
           state.selectedTopic,
           state.selectedQuestionCount,
-          ProgressStore.profileFullName(state.profile) || 'Dein Lernteam-Buddy',
-          ProgressStore.profileHasTeam(state.profile) ? state.profile.teamName : ''
+          ProgressStore.accountFullName(state.account) || 'Dein Lernteam-Buddy',
+          ProgressStore.accountHasTeam(state.account) ? state.account.teamName : ''
         );
         shareText(`ThermoHelper Raum ${code}`, txt);
       };
@@ -2560,6 +3454,17 @@
           const cr = state.challengeResult;
           cr.syncStatus = 'LOADING';
           render();
+          if (cr.isOpenTeamChallenge) {
+            const usersRes = await HighscoreServerClient.fetchAllUsers(SERVER_URL);
+            if (usersRes.status === 'ONLINE') {
+              cr.rankedEntries = ChallengeEngine.buildLeaderboardFromUsers(usersRes.users);
+              cr.teamStandingsOverride = ChallengeEngine.buildTeamStandingsFromUsers(usersRes.users);
+              cr.syncStatus = 'ONLINE';
+              cr.syncMessage = null;
+              render();
+              return;
+            }
+          }
           const localKey = cr.isOpenTeamChallenge ? 'GLOBAL' : cr.roomCode;
           const local = ProgressStore.loadRawLocalEntriesForRoom(localKey);
           const remote = cr.isOpenTeamChallenge
@@ -2591,28 +3496,40 @@
       };
     });
 
-    // Pass and Play setup
-    root.querySelectorAll('[data-pnp-player]').forEach((inp) => {
-      inp.oninput = () => {
-        const idx = Number(inp.getAttribute('data-pnp-player'));
-        state.localPlayers[idx] = inp.value.slice(0, 36);
-      };
-    });
-    root.querySelectorAll('[data-pnp-remove]').forEach((btn) => {
+    // 1:1 Handy-Duell setup events
+    const duelRefresh = root.querySelector('#btn-duel-refresh');
+    if (duelRefresh) duelRefresh.onclick = () => loadAllUsersForDuel(false);
+    root.querySelectorAll('[data-duel-mode]').forEach((btn) => {
       btn.onclick = () => {
-        const idx = Number(btn.getAttribute('data-pnp-remove'));
-        if (state.localPlayers.length > 2) {
-          state.localPlayers.splice(idx, 1);
-          render();
-        }
+        state.useManualOpponent = btn.getAttribute('data-duel-mode') === 'MANUAL';
+        render();
       };
     });
-    const pnpAdd = root.querySelector('#btn-pnp-add');
-    if (pnpAdd) {
-      pnpAdd.onclick = () => {
-        if (state.localPlayers.length < 6) {
-          state.localPlayers.push(`Spieler ${state.localPlayers.length + 1}`);
-          render();
+    const duelSearch = root.querySelector('#duel-search');
+    if (duelSearch) {
+      duelSearch.oninput = () => {
+        const pos = duelSearch.selectionStart;
+        state.duelSearch = duelSearch.value;
+        render();
+        const fresh = document.getElementById('duel-search');
+        if (fresh) { fresh.focus(); fresh.setSelectionRange(pos, pos); }
+      };
+    }
+    root.querySelectorAll('[data-pick-opponent]').forEach((row) => {
+      row.onclick = () => {
+        state.selectedOpponentKey = row.getAttribute('data-pick-opponent') || '';
+        render();
+      };
+    });
+    const duelManualOpp = root.querySelector('#duel-manual-opp');
+    if (duelManualOpp) {
+      duelManualOpp.oninput = () => {
+        state.manualOpponentName = duelManualOpp.value.slice(0, 36);
+        const startBtn = root.querySelector('#btn-pnp-start');
+        if (startBtn) {
+          const clean = ChallengeEngine.normalizePlayerName(state.manualOpponentName);
+          startBtn.disabled = !clean;
+          startBtn.textContent = clean ? `▶ 1:1 Duell gegen ${clean} starten` : 'Zuerst Gegner aus Liste wählen';
         }
       };
     }
@@ -2717,6 +3634,15 @@
       DATA = await res.json();
       if (DATA.meta && DATA.meta.highscoreBaseUrl) {
         SERVER_URL = DATA.meta.highscoreBaseUrl;
+      }
+
+      if (ProgressStore.isAccountRegistered(state.account) && state.account.userKey) {
+        HighscoreServerClient.fetchUserByKey(state.account.userKey, SERVER_URL).then((res) => {
+          if (res.status === 'ONLINE' && res.account) {
+            setSavedAccount(res.account);
+            render();
+          }
+        }).catch(() => {});
       }
 
       // Optional URL deep links (?room=THERM-482 or ?tab=challenge)
